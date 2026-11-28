@@ -1,4 +1,4 @@
-// Version: 5
+// Version: 6
 // Регулирование насоса ТП по ΔT (подача − обратка) на штатном ПИД-движке Wiren Board.
 //
 // Движок: require('pid-engine.mod').PidEngine (пакет wb-scenarios) —
@@ -50,6 +50,12 @@
 //   • ΔT > 25 — мусор от датчика, пауза 240 с;
 //   • пауза по скачку подачи сокращена 240 → 90 с: горелка по ПЗА гаснет и при
 //     резком потеплении, держать 4 минуты простоя на каждом событии не нужно.
+//
+// v6 (28.11.2026): пороги правятся с панели.
+//   • min_power и failsafe_power — каналы VD, читаются каждый цикл: граница
+//     срыва у контуров разная, а на 1Э и кольце своего замера нет;
+//   • failsafe зажимается снизу min_power: потеря датчиков не повод встать в
+//     зону срыва протока.
 
 var PidEngine = require('pid-engine.mod').PidEngine;
 
@@ -267,7 +273,7 @@ function makeDeltaPid(name, title, deltaTopic, inletTopic, powerDevice,
       var safe = Math.max(failsafeNow(), minPowerNow());
       dev[cellOutput] = Math.round(safe / 10);
       setPower(safe);
-      setStatus("нет данных датчиков — насос на середину");
+      setStatus("нет данных датчиков — насос на безопасной скорости");
       return;
     }
     setError("");
