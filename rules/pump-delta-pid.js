@@ -103,8 +103,8 @@ function makeDeltaPid(name, title, deltaTopic, inletTopic, powerDevice,
       kd: { title: "Kd", type: "range", value: 0, min: 0, max: 200, readonly: false, order: 5 },
       deadband: { title: "Мёртвая зона, K", type: "range", value: 0.3, min: 0, max: 5, readonly: false, order: 6 },
       bias: { title: "Рабочая точка (скорость), %", type: "range", value: 50, min: 0, max: 100, readonly: false, order: 7 },
-      min_power: { title: "Нижний предел скорости", type: "range", value: MIN_POWER, min: 0, max: 1000, readonly: false, order: 7.5 },
-      failsafe_power: { title: "Скорость без датчиков", type: "range", value: FAILSAFE_POWER, min: 0, max: 1000, readonly: false, order: 7.6 },
+      min_power: { title: "Нижний предел мощности (0…1000)", type: "range", value: MIN_POWER, min: 0, max: 1000, readonly: false, order: 7.5 },
+      failsafe_power: { title: "Мощность без датчиков (0…1000)", type: "range", value: FAILSAFE_POWER, min: 0, max: 1000, readonly: false, order: 7.6 },
       hold: { title: "Пауза (ручная)", type: "switch", value: false, readonly: false, order: 8 },
       gvs_hold: { title: "Пауза по ГВС", type: "switch", value: false, readonly: false, order: 9 },
       gvs_level: { title: "Активный уровень ГВС (0/1)", type: "range", value: 1, min: 0, max: 1, readonly: false, order: 9.5 },
@@ -262,7 +262,9 @@ function makeDeltaPid(name, title, deltaTopic, inletTopic, powerDevice,
       // следующая итерация пройдёт блок !wasEnabled: он сам сделает pid.reset()
       // и загрузит bias, поэтому отдельный reset здесь не нужен
       wasEnabled = false;
-      var safe = failsafeNow();
+      // failsafe тоже не опускается ниже предела: владелец может задать его
+      // меньше min_power с панели, а потеря датчиков — не повод встать в зону срыва
+      var safe = Math.max(failsafeNow(), minPowerNow());
       dev[cellOutput] = Math.round(safe / 10);
       setPower(safe);
       setStatus("нет данных датчиков — насос на середину");

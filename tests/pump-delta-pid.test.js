@@ -190,6 +190,13 @@ cycle();
 ok(power() === 350, 'failsafe_power 350 с панели: без датчиков именно столько');
 
 boot(500);
+dev[PID + '/min_power'] = 200;
+dev[PID + '/failsafe_power'] = 100;
+dev[LOOP + '/valid'] = false;
+cycle();
+ok(power() === 200, 'failsafe ниже min_power: берётся минимум, а не зона срыва');
+
+boot(500);
 dev[PID + '/min_power'] = 0;
 pidOutput = 100;
 cycle(); cycle(); cycle(); cycle(); cycle();
