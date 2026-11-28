@@ -104,7 +104,7 @@ boot(500);
 dev[LOOP + '/valid'] = false;
 cycle();
 ok(power() === 500, 'датчики отвалились: FAILSAFE_POWER 500');
-ok(/середин/.test(status()), 'состояние говорит про середину шкалы');
+ok(/безопасной скорости/.test(status()), 'состояние говорит про безопасную скорость, а не «середину»');
 
 // 4. Отрицательная ΔT — горелки нет: минимум, и НЕ пауза (дефект 21.11)
 boot(600);
@@ -176,7 +176,33 @@ cycle();
 ok(status() === 'работа', 'через 90 с пауза снята и регулятор считает снова');
 Date.now = realNow;
 
-// 11. Опорные значения в исходнике, а не в голове читателя
+// 11. Пороги правятся с панели, без перезаливки правила
+boot(500);
+dev[PID + '/min_power'] = 300;
+pidOutput = 100;
+cycle(); cycle(); cycle(); cycle();
+ok(power() === 300, 'min_power 300 с панели: ниже не опускается');
+
+boot(500);
+dev[PID + '/failsafe_power'] = 350;
+dev[LOOP + '/valid'] = false;
+cycle();
+ok(power() === 350, 'failsafe_power 350 с панели: без датчиков именно столько');
+
+boot(500);
+dev[PID + '/min_power'] = 200;
+dev[PID + '/failsafe_power'] = 100;
+dev[LOOP + '/valid'] = false;
+cycle();
+ok(power() === 200, 'failsafe ниже min_power: берётся минимум, а не зона срыва');
+
+boot(500);
+dev[PID + '/min_power'] = 0;
+pidOutput = 100;
+cycle(); cycle(); cycle(); cycle(); cycle();
+ok(power() === 0, 'min_power 0: владелец осознанно снял ограничение');
+
+// 12. Опорные значения в исходнике, а не в голове читателя
 var src = fs.readFileSync(RULE, 'utf8');
 ok(/var MIN_POWER = 100;/.test(src), 'MIN_POWER = 100 в исходнике');
 ok(/var FAILSAFE_POWER = 500;/.test(src), 'FAILSAFE_POWER = 500 в исходнике');
