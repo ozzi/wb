@@ -61,6 +61,7 @@ Safety-логика (снятие нагрузки при работе от ба
 | `battery-state` | 844 | u16 | 1 | 0 = idle, 1 = charging, 2 = discharging |
 | `battery-consumed-ah` | 845 | s16 | -0.1 | Ah |
 | `battery-time-to-go` | 846 | u16 | 0.01 | s |
+| `ac-input-source` | 826 | u16 | 1 | 0 = отключён, 1 = сеть, 2 = генератор, 3 = береговое, 240 = внешнего входа нет (инвертор от батареи) |
 
 Источник адресов — официальный `CCGX-Modbus-TCP-register-list.xlsx`
 (`com.victronenergy.system`).
