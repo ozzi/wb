@@ -37,6 +37,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Подготовить ключ
+        shell: bash
         env:
           WB_HOST: ${{ secrets.WB_HOST }}
           WB_USER: ${{ secrets.WB_USER }}
@@ -58,6 +59,7 @@ jobs:
           echo "WB_KNOWN=$KNOWN" >> "$GITHUB_ENV"
 
       - name: Разложить правила
+        shell: bash
         env:
           WB_HOST: ${{ secrets.WB_HOST }}
           WB_USER: ${{ secrets.WB_USER }}
@@ -66,4 +68,5 @@ jobs:
 
       - name: Убрать ключ
         if: always()
+        shell: bash
         run: rm -f "$WB_KEY" "$WB_KNOWN"
