@@ -85,6 +85,8 @@ function makeDeltaPid(name, title, deltaTopic, inletTopic, powerDevice,
   var cellHold = deviceName + "/hold";
   var cellGvsHold = deviceName + "/gvs_hold";
   var cellGvsLevel = deviceName + "/gvs_level";
+  var cellMinPower = deviceName + "/min_power";
+  var cellFailsafe = deviceName + "/failsafe_power";
   var cellDelta = deviceName + "/delta";
   var cellOutput = deviceName + "/output";
   var cellPower = deviceName + "/power";
@@ -101,6 +103,8 @@ function makeDeltaPid(name, title, deltaTopic, inletTopic, powerDevice,
       kd: { title: "Kd", type: "range", value: 0, min: 0, max: 200, readonly: false, order: 5 },
       deadband: { title: "Мёртвая зона, K", type: "range", value: 0.3, min: 0, max: 5, readonly: false, order: 6 },
       bias: { title: "Рабочая точка (скорость), %", type: "range", value: 50, min: 0, max: 100, readonly: false, order: 7 },
+      min_power: { title: "Нижний предел скорости", type: "range", value: MIN_POWER, min: 0, max: 1000, readonly: false, order: 7.5 },
+      failsafe_power: { title: "Скорость без датчиков", type: "range", value: FAILSAFE_POWER, min: 0, max: 1000, readonly: false, order: 7.6 },
       hold: { title: "Пауза (ручная)", type: "switch", value: false, readonly: false, order: 8 },
       gvs_hold: { title: "Пауза по ГВС", type: "switch", value: false, readonly: false, order: 9 },
       gvs_level: { title: "Активный уровень ГВС (0/1)", type: "range", value: 1, min: 0, max: 1, readonly: false, order: 9.5 },
@@ -114,6 +118,20 @@ function makeDeltaPid(name, title, deltaTopic, inletTopic, powerDevice,
   var powerCmdTopic = "/devices/" + powerDevice + "/controls/power/on";
   var powerStateTopic = powerDevice + "/power";  // dev[] принимает "<device>/<control>", не полный топик
   var errTopic = "/devices/" + deviceName + "/controls/power/meta/error";
+
+  // Пороги читаются каждый цикл: измеренная граница срыва протока у контуров
+  // разная (на 2Э это power 30, d 8178), и владелец должен иметь возможность
+  // поднять минимум с панели, не перезаливая правило. Аргументы makeDeltaPid
+  // остаются значениями по умолчанию — на случай, если канал ещё не создан.
+  function minPowerNow() {
+    var v = Number(dev[cellMinPower]);
+    return isNaN(v) ? minPower : v;
+  }
+
+  function failsafeNow() {
+    var v = Number(dev[cellFailsafe]);
+    return isNaN(v) ? failsafePower : v;
+  }
 
   var pid = new PidEngine(dev[cellKp], dev[cellKi], dev[cellKd], dev[cellDeadband]);
   var lastPower = Number(dev[powerStateTopic]) || 0;
@@ -144,7 +162,8 @@ function makeDeltaPid(name, title, deltaTopic, inletTopic, powerDevice,
 
   // пауза не должна держать опасную скорость: если вошли в неё ниже предела — поднимаем
   function ensureMin() {
-    if (lastPower < minPower) setPower(minPower);
+    var min = minPowerNow();
+    if (lastPower < min) setPower(min);
   }
 
   function cycle() {
@@ -243,8 +262,9 @@ function makeDeltaPid(name, title, deltaTopic, inletTopic, powerDevice,
       // следующая итерация пройдёт блок !wasEnabled: он сам сделает pid.reset()
       // и загрузит bias, поэтому отдельный reset здесь не нужен
       wasEnabled = false;
-      dev[cellOutput] = Math.round(failsafePower / 10);
-      setPower(failsafePower);
+      var safe = failsafeNow();
+      dev[cellOutput] = Math.round(safe / 10);
+      setPower(safe);
       setStatus("нет данных датчиков — насос на середину");
       return;
     }
@@ -262,7 +282,8 @@ function makeDeltaPid(name, title, deltaTopic, inletTopic, powerDevice,
     // ограничение скорости: не более MAX_STEP за цикл
     if (target > lastPower + MAX_STEP) target = lastPower + MAX_STEP;
     if (target < lastPower - MAX_STEP) target = lastPower - MAX_STEP;
-    if (target < minPower) target = minPower;   // ниже — контур встаёт
+    var min = minPowerNow();
+    if (target < min) target = min;   // ниже — контур встаёт
 
     dev[cellDelta] = measurement;
     dev[cellOutput] = Math.round(out * 10) / 10;
