@@ -10,8 +10,10 @@ name: Deploy rules
 # wb-mqtt-serial и панель не трогаются — им нужен рестарт драйвера и проверка
 # на месте.
 #
-# Секреты репозитория: WB_HOST (192.168.0.40), WB_USER (hermes), WB_SSH_KEY
-# (приватный ключ, публичная часть лежит в ~hermes/.ssh/authorized_keys на WB).
+# Секреты: WB_HOST (192.168.0.40), WB_USER (hermes), WB_SSH_KEY (приватный
+# ключ), WB_KNOWN_HOSTS (ключи хоста, пиннинг). Все передаются через env, а не
+# подстановкой в текст скрипта; ключ пишется в $RUNNER_TEMP и удаляется после
+# прогона.
 
 on:
   push:
@@ -34,21 +36,34 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Проверить секреты
-        run: |
-          test -n "${{ secrets.WB_HOST }}"    || { echo "::error::нет секрета WB_HOST"; exit 1; }
-          test -n "${{ secrets.WB_SSH_KEY }}" || { echo "::error::нет секрета WB_SSH_KEY"; exit 1; }
-
       - name: Подготовить ключ
+        env:
+          WB_HOST: ${{ secrets.WB_HOST }}
+          WB_USER: ${{ secrets.WB_USER }}
+          WB_SSH_KEY: ${{ secrets.WB_SSH_KEY }}
+          WB_KNOWN_HOSTS: ${{ secrets.WB_KNOWN_HOSTS }}
         run: |
-          mkdir -p ~/.ssh
-          printf '%s\n' "${{ secrets.WB_SSH_KEY }}" > ~/.ssh/wb_deploy
-          chmod 600 ~/.ssh/wb_deploy
-          ssh-keyscan -H "${{ secrets.WB_HOST }}" >> ~/.ssh/known_hosts 2>/dev/null
+          set -euo pipefail
+          [ -n "${WB_HOST:-}" ] || { echo "::error::нет секрета WB_HOST"; exit 1; }
+          [ -n "${WB_USER:-}" ] || { echo "::error::нет секрета WB_USER"; exit 1; }
+          [ -n "${WB_SSH_KEY:-}" ] || { echo "::error::нет секрета WB_SSH_KEY"; exit 1; }
+          [ -n "${WB_KNOWN_HOSTS:-}" ] || { echo "::error::нет секрета WB_KNOWN_HOSTS"; exit 1; }
+
+          KEY="$RUNNER_TEMP/wb_deploy"
+          KNOWN="$RUNNER_TEMP/wb_known_hosts"
+          umask 077
+          printf '%s\n' "$WB_SSH_KEY" > "$KEY"
+          printf '%s\n' "$WB_KNOWN_HOSTS" > "$KNOWN"
+          echo "WB_KEY=$KEY" >> "$GITHUB_ENV"
+          echo "WB_KNOWN=$KNOWN" >> "$GITHUB_ENV"
 
       - name: Разложить правила
         env:
           WB_HOST: ${{ secrets.WB_HOST }}
           WB_USER: ${{ secrets.WB_USER }}
-          WB_KEY: ~/.ssh/wb_deploy
-        run: bash scripts/deploy-rules.sh
+        run: |
+          WB_KEY="$WB_KEY" WB_KNOWN_HOSTS="$WB_KNOWN" bash scripts/deploy-rules.sh
+
+      - name: Убрать ключ
+        if: always()
+        run: rm -f "$WB_KEY" "$WB_KNOWN"
