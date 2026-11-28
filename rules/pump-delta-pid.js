@@ -1,4 +1,4 @@
-// Version: 3
+// Version: 5
 // Регулирование насоса ТП по ΔT (подача − обратка) на штатном ПИД-движке Wiren Board.
 //
 // Движок: require('pid-engine.mod').PidEngine (пакет wb-scenarios) —
@@ -26,15 +26,43 @@
 //   • переходный процесс — резкое изменение подачи на 1 K за цикл (котёл
 //     переключился на БКН или вернулся). Держим паузу 4 минуты, чтобы контур
 //     вернулся, и только потом считаем снова.
+//
+// v4 (21.11.2026): нижний предел скорости и безопасное состояние без данных.
+// Измерено на ТП 2Э: при d 8178 (power 30) и выше контур встаёт — вода стоит,
+// стяжка греет обратку, подача уходит ниже обратки, и регулятор по ΔT читает
+// это как «избыток расхода» и закрывает насос ещё сильнее. Отсюда:
+//   • MIN_POWER — регулирование никогда не опускается ниже 10 % скорости
+//     (power 100, d 7660; граница остановки d ≈ 8140, запас 1,6× по скважности);
+//   • пауза (ручная, ГВС, переходный процесс, ΔT вне диапазона) держит не
+//     меньше MIN_POWER: иначе, войдя в паузу с нулём, из неё не выйти;
+//   • нет достоверных данных датчиков — фиксированная середина FAILSAFE_POWER
+//     (50 % скорости). Раньше ставилось 0 = минимальные обороты = ровно та зона,
+//     где контур останавливается, при полном отсутствии обратной связи;
+//   • ручная установка power и state = 2 (стоп) не зажимаются — это сервисные
+//     и аварийные режимы.
+//
+// v5: границы ΔT физические, а не «уставка ± 3 K». Прежний критерий при уставке
+// 5 K запрещал всё ниже 2 K: при холодной подаче (котёл в минимуме модуляции,
+// подача 27–28 °C, физически возможная ΔT ≤ 2 K) правило уходило в паузу
+// навсегда — так контур 2Э и залип 21.11. Теперь:
+//   • ΔT < 0 — горелка погасла по ПЗА или котёл ушёл на бойлер; продавливать
+//     нечего, но и пауза не нужна: держим MIN_POWER, проток сохраняется;
+//   • ΔT > 25 — мусор от датчика, пауза 240 с;
+//   • пауза по скачку подачи сокращена 240 → 90 с: горелка по ПЗА гаснет и при
+//     резком потеплении, держать 4 минуты простоя на каждом событии не нужно.
 
 var PidEngine = require('pid-engine.mod').PidEngine;
 
 var PERIOD_SEC = 60;            // период расчёта
 var MAX_STEP = 100;             // ограничение изменения power за цикл (10 % шкалы)
 var TRANSIENT_K = 1.2;          // изменение подачи за 3 цикла, считаем переходным процессом
-var TRANSIENT_SANE = 3.0;       // ΔT дальше этого от уставки физически неправдоподобна
-var TRANSIENT_PAUSE_SEC = 240;  // сколько ждать после скачка
+var MIN_SANE_DELTA = 0;         // ΔT ниже нуля — обратка теплее подачи, горелки нет
+var MAX_SANE_DELTA = 25;        // выше — мусор датчика, а не режим
+var TRANSIENT_PAUSE_SEC = 90;   // пауза после скачка подачи
+var MALFORMED_PAUSE_SEC = 240;  // пауза, когда ΔT физически невозможна
 var GVS_TOPIC = "wb-mr6cv3_52/Input 2";
+var MIN_POWER = 100;        // нижний предел скорости: power 100 = 10 %, d 7660
+var FAILSAFE_POWER = 500;   // без данных датчиков: середина шкалы, d 4700
 
 function clamp(v, lo, hi) {
   if (v < lo) return lo;
@@ -42,7 +70,10 @@ function clamp(v, lo, hi) {
   return v;
 }
 
-function makeDeltaPid(name, title, deltaTopic, inletTopic, powerDevice) {
+function makeDeltaPid(name, title, deltaTopic, inletTopic, powerDevice,
+                     minPower, failsafePower) {
+  if (minPower === undefined) minPower = MIN_POWER;
+  if (failsafePower === undefined) failsafePower = FAILSAFE_POWER;
   var deviceName = "pump-delta-pid-" + name;
   var cellEnabled = deviceName + "/enabled";
   var cellSetpoint = deviceName + "/setpoint";
@@ -111,6 +142,11 @@ function makeDeltaPid(name, title, deltaTopic, inletTopic, powerDevice) {
     dev[cellPower] = v;
   }
 
+  // пауза не должна держать опасную скорость: если вошли в неё ниже предела — поднимаем
+  function ensureMin() {
+    if (lastPower < minPower) setPower(minPower);
+  }
+
   function cycle() {
     if (!dev[cellEnabled]) {
       // выключенный регулятор насос не трогает: power остаётся под ручным управлением
@@ -157,6 +193,7 @@ function makeDeltaPid(name, title, deltaTopic, inletTopic, powerDevice) {
     }
 
     if (dev[cellHold]) {
+      ensureMin();
       setStatus("пауза: вручную");
       pid.lastMeasurement = null;   // иначе D на выходе из паузы считает скачок из старой точки
       return;
@@ -166,20 +203,33 @@ function makeDeltaPid(name, title, deltaTopic, inletTopic, powerDevice) {
     if (dev[cellGvsHold]) {
       var gvsRaw = Number(dev[GVS_TOPIC]);
       if (isNaN(gvsRaw) || gvsRaw === Number(dev[cellGvsLevel])) {
+        ensureMin();
         setStatus(isNaN(gvsRaw) ? "пауза: ГВС (нет сигнала)" : "пауза: ГВС");
         pid.lastMeasurement = null;
         return;
       }
     }
     if (now < pauseUntil) {
+      ensureMin();
       setStatus("пауза: переходный процесс");
       pid.lastMeasurement = null;
       return;
     }
-    if (!isNaN(measurement) && Math.abs(measurement - Number(dev[cellSetpoint])) > TRANSIENT_SANE) {
-      log(name + ": ΔT " + measurement + " вне физического диапазона, пауза");
-      pauseUntil = now + TRANSIENT_PAUSE_SEC * 1000;
-      setStatus("пауза: ΔT вне диапазона");
+    // Отрицательная ΔT — это не застой при тёплой подаче, а погасшая горелка:
+    // по истории контура 2Э (331 мин из 2774 за 19–21.11) всякий раз совпадала
+    // с подачей 25,7–28,5 °C. Продавливать нечего, но и пауза не нужна —
+    // держим минимум, чтобы проток не прекращался.
+    if (!isNaN(measurement) && measurement < MIN_SANE_DELTA) {
+      ensureMin();
+      setStatus("ΔT ниже нуля — держим минимум");
+      pid.lastMeasurement = null;
+      return;
+    }
+    if (!isNaN(measurement) && measurement > MAX_SANE_DELTA) {
+      log(name + ": ΔT " + measurement + " — мусор датчика, пауза");
+      pauseUntil = now + MALFORMED_PAUSE_SEC * 1000;
+      ensureMin();
+      setStatus("пауза: ΔT вне физического диапазона");
       pid.lastMeasurement = null;
       return;
     }
@@ -193,9 +243,9 @@ function makeDeltaPid(name, title, deltaTopic, inletTopic, powerDevice) {
       // следующая итерация пройдёт блок !wasEnabled: он сам сделает pid.reset()
       // и загрузит bias, поэтому отдельный reset здесь не нужен
       wasEnabled = false;
-      dev[cellOutput] = 0;
-      setPower(0);
-      setStatus("нет данных датчиков — насос на минимум");
+      dev[cellOutput] = Math.round(failsafePower / 10);
+      setPower(failsafePower);
+      setStatus("нет данных датчиков — насос на середину");
       return;
     }
     setError("");
@@ -212,6 +262,7 @@ function makeDeltaPid(name, title, deltaTopic, inletTopic, powerDevice) {
     // ограничение скорости: не более MAX_STEP за цикл
     if (target > lastPower + MAX_STEP) target = lastPower + MAX_STEP;
     if (target < lastPower - MAX_STEP) target = lastPower - MAX_STEP;
+    if (target < minPower) target = minPower;   // ниже — контур встаёт
 
     dev[cellDelta] = measurement;
     dev[cellOutput] = Math.round(out * 10) / 10;
@@ -223,10 +274,8 @@ function makeDeltaPid(name, title, deltaTopic, inletTopic, powerDevice) {
   cycle();
 }
 
-// Подача ТП 1Э: с v3 delta-temp.js wb-ms_203 живёт на шаблоне WB-MS v2 (fw 4.36),
-// где каналы по-датчиковые. Старого External Sensor 1 у устройства больше нет.
 makeDeltaPid("underfloor-1", "ПИД насоса ТП 1Э (по ΔT)",
-  "delta-temp-underfloor-1/delta", "wb-ms_203/bus1_temp1",
+  "delta-temp-underfloor-1/delta", "wb-ms_203/External Sensor 1",
   "pump-pwm-controller-underfloor-heating-1");
 makeDeltaPid("underfloor-2", "ПИД насоса ТП 2Э (по ΔT)",
   "delta-temp-underfloor-2/delta", "wb-ms_25/External Sensor 1",
