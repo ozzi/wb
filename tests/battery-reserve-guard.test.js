@@ -99,23 +99,26 @@ ok(dev['battery-reserve-guard/mode'] === 0, 'сеть вернулась: реж
 ok(hold('underfloor-2') === false, 'сеть вернулась: ПИД отпущен');
 ok(power('primary-ring') === 0, 'сеть вернулась: кольцу вернули прежнюю уставку');
 
-// 4. На батарее, но SOC выше порога — не ограничиваем
+// 4. На батарее, но SOC выше порога — не ограничиваем, и режим это честно показывает
 reset();
 set('victron-venus/ac-input-source', 240);
 set('victron-venus/battery-soc', 75);
 guard.update();
 ok(power('underfloor-heating-2') === 500, 'батарея 75 %: скорость не менялась');
-ok(dev['battery-reserve-guard/mode'] === 1, 'батарея 75 %: режим отображается как резерв');
+ok(dev['battery-reserve-guard/mode'] === 3, 'батарея 75 %: режим «на резерве», а не «экономия»');
 
-// 5. Гистерезиса нет: снятие ограничения при SOC выше порога, сеть всё ещё нет
+// 5. Гистерезис: на пороге обратно не выходим, только на порог + 5
 reset();
 set('victron-venus/ac-input-source', 240);
 set('victron-venus/battery-soc', 40);
 guard.update();
 ok(power('underfloor-heating-2') === 100, 'вошли в экономию');
+set('victron-venus/battery-soc', 52);
+guard.update();
+ok(hold('underfloor-2') === true, 'SOC 52 % при пороге 50: ограничение держится');
 set('victron-venus/battery-soc', 55);
 guard.update();
-ok(hold('underfloor-2') === false, 'SOC вышел за порог: ПИД снова управляет');
+ok(hold('underfloor-2') === false, 'SOC 55 % (порог + 5): ПИД снова управляет');
 
 // 6. Нет данных Victron — fail-open, отопление важнее экономии
 reset();
@@ -127,6 +130,37 @@ set('victron-venus/battery-soc', 'unavailable');
 guard.update();
 ok(dev['battery-reserve-guard/mode'] === 2, 'нет SOC: режим «нет данных»');
 ok(hold('underfloor-2') === false, 'нет SOC: ограничение снято');
+
+// 6a. Отказ связи приходит как error_value 0xFFFF, а не как пропажа канала
+reset();
+set('victron-venus/ac-input-source', 240);
+set('victron-venus/battery-soc', 40);
+guard.update();
+ok(power('underfloor-heating-2') === 100, 'экономия включена на живых данных');
+set('victron-venus/battery-soc', 65535);
+guard.update();
+ok(dev['battery-reserve-guard/mode'] === 2, 'SOC 0xFFFF: режим «нет данных»');
+ok(power('underfloor-heating-2') !== 0, 'SOC 0xFFFF: насосы не загнаны в стоп');
+set('victron-venus/battery-soc', 40);
+set('victron-venus/ac-input-source', 65535);
+guard.update();
+ok(dev['battery-reserve-guard/mode'] === 2, 'источник 0xFFFF: режим «нет данных»');
+
+// 6b. Уставка кольца приходит позже (правила грузятся по алфавиту)
+reset();
+delete dev['pump-pwm-controller-primary-ring/power'];
+set('victron-venus/ac-input-source', 240);
+set('victron-venus/battery-soc', 40);
+guard.update();
+ok(dev['battery-reserve-guard/mode'] === 1, 'канала кольца нет: экономия всё равно включается');
+ok(hold('underfloor-2') === true, 'канала кольца нет: ПИД на паузе');
+set('pump-pwm-controller-primary-ring/power', 40);
+guard.update();
+ok(power('primary-ring') === 100, 'кольцо ушло на минимум, как только канал появился');
+set('victron-venus/ac-input-source', 1);
+guard.update();
+ok(power('primary-ring') === 40, 'уставка кольца вернулась прежней (40)');
+
 
 // 7. Сторож выключен — не вмешивается
 reset();

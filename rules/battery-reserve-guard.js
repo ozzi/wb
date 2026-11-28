@@ -33,6 +33,20 @@ var STATE_TOPIC = VICTRON + "/battery-state";
 // Значение /Ac/ActiveIn/Source, когда внешнего входа нет: инвертор кормит дом
 // от батареи (1 = сеть, 2 = генератор, 3 = береговое питание, 240 = нет входа).
 var SOURCE_NO_AC = 240;
+var SOURCE_GRID = 1;
+var SOURCE_GENERATOR = 2;
+var SOURCE_SHORE = 3;
+
+// Состояние батареи (регистр 844): 0 покой, 1 заряд, 2 разряд.
+var BATTERY_CHARGING = 1;
+
+// Значения по умолчанию живут в одном месте: и в ячейке, и в fallback.
+var DEFAULT_MIN_POWER = 100;
+var DEFAULT_SOC_THRESHOLD = 50;
+
+// Гистерезис выхода: обратно в норму не на самом пороге, иначе при колебаниях
+// SOC вокруг 50 % насосы будут дёргаться туда-обратно каждую минуту.
+var SOC_HYSTERESIS = 5;
 
 // Насосы: два под ПИД (2Э и 1Э), кольцо — ручная уставка power.
 var PUMPS = [
@@ -47,8 +61,8 @@ defineVirtualDevice(deviceName, {
   title: "Сторож резерва",
   cells: {
     enabled: { title: "Включено", type: "switch", value: true, readonly: false, order: 1 },
-    soc_threshold: { title: "Порог SOC, %", type: "range", value: 50, min: 10, max: 90, readonly: false, order: 2 },
-    min_power: { title: "Минимальная скорость насосов, 0…1000", type: "range", value: 100, min: 0, max: 1000, readonly: false, order: 3 },
+    soc_threshold: { title: "Порог SOC, %", type: "range", value: DEFAULT_SOC_THRESHOLD, min: 10, max: 90, readonly: false, order: 2 },
+    min_power: { title: "Минимальная скорость насосов, 0…1000", type: "range", value: DEFAULT_MIN_POWER, min: 0, max: 1000, readonly: false, order: 3 },
     mode: {
       title: "Режим",
       type: "value",
@@ -58,7 +72,8 @@ defineVirtualDevice(deviceName, {
       enum: {
         0: { en: "Normal", ru: "Норма" },
         1: { en: "Economy", ru: "Экономия" },
-        2: { en: "No data", ru: "Нет данных Victron" }
+        2: { en: "No data", ru: "Нет данных Victron" },
+        3: { en: "On battery", ru: "На резерве" }
       }
     },
     soc: { title: "SOC, %", type: "value", value: -1, readonly: true, order: 5 },
@@ -80,7 +95,9 @@ var cellTransitions = deviceName + "/transitions";
 // Состояние до входа в экономию, чтобы вернуть его при выходе.
 var saved = {
   active: false,
-  ringPower: null
+  ringPower: null,
+  // кольцо уже переведено на минимум; до этого уставка ещё не поймана
+  ringLimited: false
 };
 var transitions = 0;
 
@@ -115,24 +132,33 @@ function setEconomy(active, reason) {
   var pumps = PUMPS;
   var minPower = num(dev[cellMinPower]);
 
-  if (active && minPower === null) minPower = 100;
+  if (minPower === null) minPower = DEFAULT_MIN_POWER;
 
   for (var i = 0; i < pumps.length; i++) {
     var pump = pumps[i];
     var powerCell = pumpPowerCell(pump.name);
 
     if (active) {
-      if (!saved.active && pump.pidLoop === null) {
-        saved.ringPower = num(dev[powerCell]);
-      }
       // ПИД пишет power каждую минуту, поэтому сначала пауза, потом уставка:
       // иначе регулятор перезапишет минимум своей рабочей точкой.
       if (pump.pidLoop !== null) writeCell(pidHoldCell(pump.pidLoop), true);
+
+      // Кольцо без регулятора: прежнюю уставку запоминаем перед первой
+      // записью. На старте WB правила грузятся по алфавиту, и канала насоса
+      // может ещё не быть — тогда не пишем, а пробуем в следующем цикле,
+      // иначе возвращать будет некуда.
+      if (pump.pidLoop === null && !saved.ringLimited) {
+        var ringNow = num(dev[powerCell]);
+        if (ringNow === null) continue;
+        saved.ringPower = ringNow;
+        saved.ringLimited = true;
+      }
+
       writeCell(powerCell, minPower);
     } else {
       if (pump.pidLoop !== null) {
         writeCell(pidHoldCell(pump.pidLoop), false);
-      } else if (saved.ringPower !== null) {
+      } else if (saved.ringLimited && saved.ringPower !== null) {
         writeCell(powerCell, saved.ringPower);
       }
     }
@@ -144,14 +170,32 @@ function setEconomy(active, reason) {
     log("battery-reserve-guard: " + (active ? "экономия" : "норма") +
         " (" + reason + "), переход " + transitions);
     saved.active = active;
-    if (!active) saved.ringPower = null;
+    if (!active) {
+      saved.ringPower = null;
+      saved.ringLimited = false;
+    }
   }
+}
+
+// Отказ связи с Venus драйвер отдаёт не пропажей канала, а error_value из
+// шаблона (0xFFFF): канал остаётся на месте, в нём мусор. Поэтому проверяем
+// диапазон, а не только «канала нет».
+function validSoc(value) {
+  return value !== null && value >= 0 && value <= 100;
+}
+
+function validSource(value) {
+  return value === SOURCE_GRID || value === SOURCE_GENERATOR ||
+         value === SOURCE_SHORE || value === SOURCE_NO_AC;
 }
 
 function update() {
   var soc = num(dev[SOC_TOPIC]);
   var source = num(dev[SOURCE_TOPIC]);
   var batteryState = num(dev[STATE_TOPIC]);
+
+  if (!validSoc(soc)) soc = null;
+  if (!validSource(source)) source = null;
 
   setCell(cellSoc, soc === null ? -1 : soc);
 
@@ -178,25 +222,33 @@ function update() {
 
   if (!onBattery) {
     setCell(cellMode, 0);
-    setCell(cellReason, "сеть" + (batteryState === 1 ? ", батарея заряжается" : ""));
+    setCell(cellReason, "сеть" + (batteryState === BATTERY_CHARGING ? ", батарея заряжается" : ""));
     if (saved.active) setEconomy(false, "вернулась сеть");
     return;
   }
 
   var threshold = num(dev[cellThreshold]);
-  if (threshold === null) threshold = 50;
+  if (threshold === null) threshold = DEFAULT_SOC_THRESHOLD;
 
-  if (soc < threshold) {
+  // Вход на пороге, выход — на пороге плюс гистерезис: иначе колебания SOC
+  // вокруг одного значения дёргают насосы каждую минуту.
+  if (!saved.active && soc < threshold) {
     setCell(cellMode, 1);
     setCell(cellReason, "батарея " + soc + " %, порог " + threshold + " %");
     setEconomy(true, "батарея " + soc + " % < " + threshold + " %");
-  } else {
-    setCell(cellMode, 1);
-    setCell(cellReason, "батарея " + soc + " %, ещё не порог");
-    // Порог пересечён вверх, но сеть не вернулась — снимаем ограничение и
-    // снова отдаём насосы регулятору: запас восстановился.
-    if (saved.active) setEconomy(false, "SOC вышел за порог");
+    return;
   }
+
+  if (saved.active && soc < threshold + SOC_HYSTERESIS) {
+    setCell(cellMode, 1);
+    setCell(cellReason, "батарея " + soc + " %, держим минимум");
+    setEconomy(true, "батарея " + soc + " %, держим минимум");
+    return;
+  }
+
+  setCell(cellMode, 3);
+  setCell(cellReason, "батарея " + soc + " %, ограничение снято");
+  if (saved.active) setEconomy(false, "SOC вышел за порог");
 }
 
 defineRule("battery-reserve-guard-soc", {
