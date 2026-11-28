@@ -16,7 +16,10 @@
 // серия) срыв протока измерен на ТП 2Э: d = 8178, что соответствует power ≈ 30.
 // Ниже этого насос останавливается, хотя формально «регулируется». Поэтому
 // рабочий минимум — power 100 (d 7660), с запасом 34 % от границы срыва.
-// Граница измерена только на 2Э; 1Э и кольцо — та же модель, поэтому порог общий.
+// Граница измерена только на 2Э. У 1Э насос мощнее по напору (25/75 против
+// 25/70), поэтому тот же минимум принят в первом приближении — своего замера
+// на 1Э нет. Кольцо — отдельный случай: гидросопротивления у него нет, срыв
+// протока не наступает, и минимум для него — 0 (d 8400).
 //
 // Приоритеты:
 //   1) вернулась сеть — снять ограничение немедленно, независимо от SOC;
@@ -49,10 +52,16 @@ var DEFAULT_SOC_THRESHOLD = 50;
 var SOC_HYSTERESIS = 5;
 
 // Насосы: два под ПИД (2Э и 1Э), кольцо — ручная уставка power.
+//
+// floor: собственная минимально безопасная скорость. null — брать из канала
+// min_power (контуры ТП: power 100 = d 7660, граница срыва d 8178). Кольцо
+// считается нулём: у него нет гидросопротивления, срыв протока не наступает,
+// и power 0 (d 8400, минимальные обороты) для него и есть минимум. Гнать его
+// к 100 значило бы не экономить, а разгонять.
 var PUMPS = [
-  { name: "underfloor-heating-2", pidLoop: "underfloor-2" },
-  { name: "underfloor-heating-1", pidLoop: "underfloor-1" },
-  { name: "primary-ring", pidLoop: null }
+  { name: "underfloor-heating-2", pidLoop: "underfloor-2", floor: null },
+  { name: "underfloor-heating-1", pidLoop: "underfloor-1", floor: null },
+  { name: "primary-ring", pidLoop: null, floor: 0 }
 ];
 
 var deviceName = "battery-reserve-guard";
@@ -62,7 +71,7 @@ defineVirtualDevice(deviceName, {
   cells: {
     enabled: { title: "Включено", type: "switch", value: true, readonly: false, order: 1 },
     soc_threshold: { title: "Порог SOC, %", type: "range", value: DEFAULT_SOC_THRESHOLD, min: 10, max: 90, readonly: false, order: 2 },
-    min_power: { title: "Минимальная скорость насосов, 0…1000", type: "range", value: DEFAULT_MIN_POWER, min: 0, max: 1000, readonly: false, order: 3 },
+    min_power: { title: "Минимум для насосов ТП (0…1000)", type: "range", value: DEFAULT_MIN_POWER, min: 0, max: 1000, readonly: false, order: 3 },
     mode: {
       title: "Режим",
       type: "value",
@@ -137,6 +146,7 @@ function setEconomy(active, reason) {
   for (var i = 0; i < pumps.length; i++) {
     var pump = pumps[i];
     var powerCell = pumpPowerCell(pump.name);
+    var floor = (pump.floor === null || pump.floor === undefined) ? minPower : pump.floor;
 
     if (active) {
       // ПИД пишет power каждую минуту, поэтому сначала пауза, потом уставка:
@@ -154,7 +164,7 @@ function setEconomy(active, reason) {
         saved.ringLimited = true;
       }
 
-      writeCell(powerCell, minPower);
+      writeCell(powerCell, floor);
     } else {
       if (pump.pidLoop !== null) {
         writeCell(pidHoldCell(pump.pidLoop), false);
