@@ -1,0 +1,72 @@
+name: Deploy rules
+
+# Автодеплой правил на контроллер после влития в main.
+#
+# Почему self-hosted: контроллер 192.168.0.40 живёт в домашней сети, с
+# GitHub-hosted раннера до него не доехать. Раннер `ct118-ozzi-wb` стоит в той
+# же сети и ходит на WB по SSH ключом из секретов.
+#
+# Что деплоится: только `rules/*.js`. Конфиги драйверов, шаблоны
+# wb-mqtt-serial и панель не трогаются — им нужен рестарт драйвера и проверка
+# на месте.
+#
+# Секреты: WB_HOST (192.168.0.40), WB_USER (hermes), WB_SSH_KEY (приватный
+# ключ), WB_KNOWN_HOSTS (ключи хоста, пиннинг). Все передаются через env, а не
+# подстановкой в текст скрипта; ключ пишется в $RUNNER_TEMP и удаляется после
+# прогона.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'rules/*.js'
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-rules
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, linux, x64, ghrunner]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Подготовить ключ
+        shell: bash
+        env:
+          WB_HOST: ${{ secrets.WB_HOST }}
+          WB_USER: ${{ secrets.WB_USER }}
+          WB_SSH_KEY: ${{ secrets.WB_SSH_KEY }}
+          WB_KNOWN_HOSTS: ${{ secrets.WB_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          [ -n "${WB_HOST:-}" ] || { echo "::error::нет секрета WB_HOST"; exit 1; }
+          [ -n "${WB_USER:-}" ] || { echo "::error::нет секрета WB_USER"; exit 1; }
+          [ -n "${WB_SSH_KEY:-}" ] || { echo "::error::нет секрета WB_SSH_KEY"; exit 1; }
+          [ -n "${WB_KNOWN_HOSTS:-}" ] || { echo "::error::нет секрета WB_KNOWN_HOSTS"; exit 1; }
+
+          KEY="$RUNNER_TEMP/wb_deploy"
+          KNOWN="$RUNNER_TEMP/wb_known_hosts"
+          umask 077
+          printf '%s\n' "$WB_SSH_KEY" > "$KEY"
+          printf '%s\n' "$WB_KNOWN_HOSTS" > "$KNOWN"
+          echo "WB_KEY=$KEY" >> "$GITHUB_ENV"
+          echo "WB_KNOWN=$KNOWN" >> "$GITHUB_ENV"
+
+      - name: Разложить правила
+        shell: bash
+        env:
+          WB_HOST: ${{ secrets.WB_HOST }}
+          WB_USER: ${{ secrets.WB_USER }}
+        run: |
+          WB_KEY="$WB_KEY" WB_KNOWN_HOSTS="$WB_KNOWN" bash scripts/deploy-rules.sh
+
+      - name: Убрать ключ
+        if: always()
+        shell: bash
+        run: rm -f "$WB_KEY" "$WB_KNOWN"
