@@ -51,6 +51,16 @@
                 "readonly": true
             },
             {
+                "name": "AC input source",
+                "id": "ac-input-source",
+                "reg_type": "holding",
+                "address": 826,
+                "format": "u16",
+                "enum": [0, 1, 2, 3, 240],
+                "error_value": "0xFFFF",
+                "readonly": true
+            },
+            {
                 "name": "Battery state",
                 "id": "battery-state",
                 "reg_type": "holding",
