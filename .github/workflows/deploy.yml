@@ -1,0 +1,54 @@
+name: Deploy rules
+
+# Автодеплой правил на контроллер после влития в main.
+#
+# Почему self-hosted: контроллер 192.168.0.40 живёт в домашней сети, с
+# GitHub-hosted раннера до него не доехать. Раннер `ct118-ozzi-wb` стоит в той
+# же сети и ходит на WB по SSH ключом из секретов.
+#
+# Что деплоится: только `rules/*.js`. Конфиги драйверов, шаблоны
+# wb-mqtt-serial и панель не трогаются — им нужен рестарт драйвера и проверка
+# на месте.
+#
+# Секреты репозитория: WB_HOST (192.168.0.40), WB_USER (hermes), WB_SSH_KEY
+# (приватный ключ, публичная часть лежит в ~hermes/.ssh/authorized_keys на WB).
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'rules/*.js'
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-rules
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, linux, x64, ghrunner]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Проверить секреты
+        run: |
+          test -n "${{ secrets.WB_HOST }}"    || { echo "::error::нет секрета WB_HOST"; exit 1; }
+          test -n "${{ secrets.WB_SSH_KEY }}" || { echo "::error::нет секрета WB_SSH_KEY"; exit 1; }
+
+      - name: Подготовить ключ
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "${{ secrets.WB_SSH_KEY }}" > ~/.ssh/wb_deploy
+          chmod 600 ~/.ssh/wb_deploy
+          ssh-keyscan -H "${{ secrets.WB_HOST }}" >> ~/.ssh/known_hosts 2>/dev/null
+
+      - name: Разложить правила
+        env:
+          WB_HOST: ${{ secrets.WB_HOST }}
+          WB_USER: ${{ secrets.WB_USER }}
+          WB_KEY: ~/.ssh/wb_deploy
+        run: bash scripts/deploy-rules.sh
