@@ -69,6 +69,9 @@ function reset() {
     set('pump-pwm-controller-primary-ring/power', 0);
     set('pump-delta-pid-underfloor-2/hold', false);
     set('pump-delta-pid-underfloor-1/hold', false);
+    // вернуть сторожа в норму: иначе он остаётся в экономии с прошлого сценария
+    // и уставка кольца не перезапоминается
+    guard.update();
 }
 
 // 1. Сеть, полный SOC — ничего не трогаем
@@ -87,9 +90,20 @@ guard.update();
 ok(dev['battery-reserve-guard/mode'] === 1, 'батарея 40 %: режим «экономия»');
 ok(power('underfloor-heating-2') === 100, 'батарея 40 %: 2Э на минимуме');
 ok(power('underfloor-heating-1') === 100, 'батарея 40 %: 1Э на минимуме');
-ok(power('primary-ring') === 100, 'батарея 40 %: кольцо на минимуме');
+ok(power('primary-ring') === 0, 'батарея 40 %: кольцо на своём минимуме 0, а не на 100');
 ok(hold('underfloor-2') === true && hold('underfloor-1') === true,
     'батарея 40 %: ПИД на паузе, иначе перезапишет минимум');
+
+// 2a. Кольцо с ненулевой уставкой: на резерв уходит в 0, на сети — обратно
+reset();
+set('pump-pwm-controller-primary-ring/power', 400);
+set('victron-venus/ac-input-source', 240);
+set('victron-venus/battery-soc', 40);
+guard.update();
+ok(power('primary-ring') === 0, 'кольцо с 400 ушло в 0, а не в 100');
+set('victron-venus/ac-input-source', 1);
+guard.update();
+ok(power('primary-ring') === 400, 'на сети кольцу вернулась прежняя уставка 400');
 
 // 3. Возврат сети — немедленно в норму, независимо от SOC
 set('victron-venus/ac-input-source', 1);
@@ -97,7 +111,7 @@ set('victron-venus/battery-soc', 41);
 guard.update();
 ok(dev['battery-reserve-guard/mode'] === 0, 'сеть вернулась: режим «норма»');
 ok(hold('underfloor-2') === false, 'сеть вернулась: ПИД отпущен');
-ok(power('primary-ring') === 0, 'сеть вернулась: кольцу вернули прежнюю уставку');
+ok(power('primary-ring') === 400, 'сеть вернулась: кольцо осталось на своей уставке 400');
 
 // 4. На батарее, но SOC выше порога — не ограничиваем, и режим это честно показывает
 reset();
@@ -156,7 +170,7 @@ ok(dev['battery-reserve-guard/mode'] === 1, 'канала кольца нет: �
 ok(hold('underfloor-2') === true, 'канала кольца нет: ПИД на паузе');
 set('pump-pwm-controller-primary-ring/power', 40);
 guard.update();
-ok(power('primary-ring') === 100, 'кольцо ушло на минимум, как только канал появился');
+ok(power('primary-ring') === 0, 'кольцо ушло на свой минимум 0, как только канал появился');
 set('victron-venus/ac-input-source', 1);
 guard.update();
 ok(power('primary-ring') === 40, 'уставка кольца вернулась прежней (40)');
