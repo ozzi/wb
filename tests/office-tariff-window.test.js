@@ -226,6 +226,21 @@ check("первый запуск в пике не затирает уставк�
   assert.strictEqual(dev["office-tariff-window/base_setpoint"], "15");
 });
 
+// База потеряна (ячейка пуста), а на канале уже защитные 5 °C — это наш след.
+reset();
+setClock("21:00");
+dev["wbsc_office2/target_temperature"] = 5;
+m.tick();
+check("5 °C при пустой базе в пике не становятся базой", function () {
+  assert.strictEqual(dev["office-tariff-window/base_setpoint"], "10");
+  assert.strictEqual(dev["office-tariff-window/peak_yield"], undefined);
+});
+setClock("12:00");
+m.tick();
+check("после пика возвращается fallback, а не 5 °C", function () {
+  assert.strictEqual(dev["wbsc_office2/target_temperature"], 10);
+});
+
 // Пустая или нулевая уставка сценария — не значение.
 reset();
 setClock("12:00");
