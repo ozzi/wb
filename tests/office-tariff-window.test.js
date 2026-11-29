@@ -79,22 +79,22 @@ check("06:59 — ночь (конец ночи)", function () {
 
 console.log("Следующее переключение:");
 
-check("в пике 08:30 — ближайшая граница 11:00, нагрев разрешается", function () {
+check("в пике 08:30 — ближайшая граница 11:00, уставка возвращается", function () {
   var n = m.nextSwitch(8 * 60 + 30);
   assert.strictEqual(n.minutes, 11 * 60);
-  assert.strictEqual(n.heat, true);
-  assert.strictEqual(n.heatNow, false);
+  assert.strictEqual(n.back, true);
+  assert.strictEqual(n.backNow, false);
 });
-check("в полупике 19:00 — ближайшая граница 20:00, нагрев запрещается", function () {
+check("в полупике 19:00 — ближайшая граница 20:00, уставка понижается", function () {
   var n = m.nextSwitch(19 * 60);
   assert.strictEqual(n.minutes, 20 * 60);
-  assert.strictEqual(n.heat, false);
-  assert.strictEqual(n.heatNow, true);
+  assert.strictEqual(n.back, false);
+  assert.strictEqual(n.backNow, true);
 });
-check("в полупике 22:30 — граница завтра 08:00, нагрев запрещается", function () {
+check("в полупике 22:30 — граница завтра 08:00, уставка понижается", function () {
   var n = m.nextSwitch(22 * 60 + 30);
   assert.strictEqual(n.minutes, 8 * 60 + 1440);
-  assert.strictEqual(n.heat, false);
+  assert.strictEqual(n.back, false);
   assert.strictEqual(n.tomorrow, true);
 });
 check("в ночи 23:30 — граница завтра 08:00", function () {
@@ -112,6 +112,146 @@ check("суммарно 5 часов пика (300 мин)", function () {
   }
   assert.strictEqual(total, 300);
 });
+
+console.log("Уставка в пике:");
+
+check("пик без ручной правки — защитные 5 °C", function () {
+  assert.strictEqual(m.setpointFor("пик", 10, false), 5);
+});
+check("пик после ручной правки — базовая уставка", function () {
+  assert.strictEqual(m.setpointFor("пик", 10, true), 10);
+});
+check("полупик — базовая уставка", function () {
+  assert.strictEqual(m.setpointFor("полупик", 10, false), 10);
+});
+check("ночь — базовая уставка, даже если она не 10", function () {
+  assert.strictEqual(m.setpointFor("ночь", 12, false), 12);
+});
+
+console.log("Окно ручной правки:");
+
+check("09:30 — утреннее окно с датой", function () {
+  assert.strictEqual(m.peakWindowKey(9 * 60 + 30, "2026-11-29"), "2026-11-29#08:00");
+});
+check("21:00 — вечернее окно с датой", function () {
+  assert.strictEqual(m.peakWindowKey(21 * 60, "2026-11-29"), "2026-11-29#20:00");
+});
+check("12:00 — вне пика, окна нет", function () {
+  assert.strictEqual(m.peakWindowKey(12 * 60, "2026-11-29"), "");
+});
+
+console.log("Базовая уставка из ячейки:");
+
+check("пустая ячейка — 10 °C", function () {
+  assert.strictEqual(m.baseOrDefault(""), 10);
+});
+check("ноль — 10 °C (0 уставкой офиса быть не может)", function () {
+  assert.strictEqual(m.baseOrDefault("0"), 10);
+});
+check("мусор — 10 °C", function () {
+  assert.strictEqual(m.baseOrDefault("нет"), 10);
+});
+check("записанное значение читается", function () {
+  assert.strictEqual(m.baseOrDefault("12.5"), 12.5);
+});
+
+console.log("Поведение tick():");
+
+// Управляемые часы: подменяем Date.now, чтобы проверять пик и полупик
+// без ожидания реального времени.
+var realNow = Date.now;
+function setClock(hhmm) {
+  var parts = hhmm.split(":");
+  var hh = parseInt(parts[0], 10) - 4;          // Самара, UTC+4
+  var ms = Date.UTC(2026, 10, 29, hh, parseInt(parts[1], 10), 0);
+  Date.now = function () { return ms; };
+}
+function reset() {
+  var k;
+  for (k in dev) { delete dev[k]; }
+  m.state.lastSetpoint = undefined;
+  m.state.lastReason = "";
+  m.state.noScenario = false;
+}
+
+// Обычный цикл: день — база, пик — 5, после пика — снова база.
+reset();
+setClock("12:00");
+dev["wbsc_office2/target_temperature"] = 10;
+m.tick();
+check("днём правило запоминает базу и уставку не трогает", function () {
+  assert.strictEqual(dev["office-tariff-window/base_setpoint"], "10");
+  assert.strictEqual(dev["wbsc_office2/target_temperature"], 10);
+});
+
+setClock("09:00");
+m.tick();
+check("в пике ставит 5 °C", function () {
+  assert.strictEqual(dev["wbsc_office2/target_temperature"], 5);
+  assert.strictEqual(dev["office-tariff-window/setpoint_now"], "5");
+});
+check("база в пике не перезаписывается", function () {
+  assert.strictEqual(dev["office-tariff-window/base_setpoint"], "10");
+});
+
+dev["wbsc_office2/target_temperature"] = 12;
+m.tick();
+check("ручную правку в пике не затирает", function () {
+  assert.strictEqual(dev["wbsc_office2/target_temperature"], 12);
+  assert.strictEqual(dev["office-tariff-window/base_setpoint"], "12");
+  assert.strictEqual(dev["office-tariff-window/peak_yield"], "2026-11-29#08:00");
+});
+
+dev["wbsc_office2/target_temperature"] = 18;
+m.tick();
+check("повторную правку в том же окне тоже не затирает", function () {
+  assert.strictEqual(dev["wbsc_office2/target_temperature"], 18);
+  assert.strictEqual(dev["office-tariff-window/base_setpoint"], "18");
+});
+
+setClock("12:00");
+m.tick();
+check("после окна держится новая база", function () {
+  assert.strictEqual(dev["wbsc_office2/target_temperature"], 18);
+  assert.strictEqual(dev["office-tariff-window/peak_yield"], "");
+});
+
+// Первый запуск правила пришёлся на пик, база ещё не записана.
+reset();
+setClock("21:00");
+dev["wbsc_office2/target_temperature"] = 15;
+m.tick();
+check("первый запуск в пике не затирает уставку владельца", function () {
+  assert.strictEqual(dev["wbsc_office2/target_temperature"], 15);
+  assert.strictEqual(dev["office-tariff-window/base_setpoint"], "15");
+});
+
+// База потеряна (ячейка пуста), а на канале уже защитные 5 °C — это наш след.
+reset();
+setClock("21:00");
+dev["wbsc_office2/target_temperature"] = 5;
+m.tick();
+check("5 °C при пустой базе в пике не становятся базой", function () {
+  assert.strictEqual(dev["office-tariff-window/base_setpoint"], "10");
+  assert.strictEqual(dev["office-tariff-window/peak_yield"], undefined);
+});
+setClock("12:00");
+m.tick();
+check("после пика возвращается fallback, а не 5 °C", function () {
+  assert.strictEqual(dev["wbsc_office2/target_temperature"], 10);
+});
+
+// Пустая или нулевая уставка сценария — не значение.
+reset();
+setClock("12:00");
+dev["wbsc_office2/target_temperature"] = "";
+m.tick();
+check("пустая уставка не пишется как база", function () {
+  assert.strictEqual(dev["office-tariff-window/base_setpoint"], undefined);
+  assert.strictEqual(dev["wbsc_office2/target_temperature"], "");
+});
+
+Date.now = realNow;
 
 if (failures > 0) {
   console.log("\n" + failures + " проверок провалено");
