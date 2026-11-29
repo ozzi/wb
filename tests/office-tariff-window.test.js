@@ -166,7 +166,16 @@ function setClock(hhmm) {
   var ms = Date.UTC(2026, 10, 29, hh, parseInt(parts[1], 10), 0);
   Date.now = function () { return ms; };
 }
+function reset() {
+  var k;
+  for (k in dev) { delete dev[k]; }
+  m.state.lastSetpoint = undefined;
+  m.state.lastReason = "";
+  m.state.noScenario = false;
+}
 
+// Обычный цикл: день — база, пик — 5, после пика — снова база.
+reset();
 setClock("12:00");
 dev["wbsc_office2/target_temperature"] = 10;
 m.tick();
@@ -193,11 +202,38 @@ check("ручную правку в пике не затирает", function ()
   assert.strictEqual(dev["office-tariff-window/peak_yield"], "2026-11-29#08:00");
 });
 
+dev["wbsc_office2/target_temperature"] = 18;
+m.tick();
+check("повторную правку в том же окне тоже не затирает", function () {
+  assert.strictEqual(dev["wbsc_office2/target_temperature"], 18);
+  assert.strictEqual(dev["office-tariff-window/base_setpoint"], "18");
+});
+
 setClock("12:00");
 m.tick();
 check("после окна держится новая база", function () {
-  assert.strictEqual(dev["wbsc_office2/target_temperature"], 12);
+  assert.strictEqual(dev["wbsc_office2/target_temperature"], 18);
   assert.strictEqual(dev["office-tariff-window/peak_yield"], "");
+});
+
+// Первый запуск правила пришёлся на пик, база ещё не записана.
+reset();
+setClock("21:00");
+dev["wbsc_office2/target_temperature"] = 15;
+m.tick();
+check("первый запуск в пике не затирает уставку владельца", function () {
+  assert.strictEqual(dev["wbsc_office2/target_temperature"], 15);
+  assert.strictEqual(dev["office-tariff-window/base_setpoint"], "15");
+});
+
+// Пустая или нулевая уставка сценария — не значение.
+reset();
+setClock("12:00");
+dev["wbsc_office2/target_temperature"] = "";
+m.tick();
+check("пустая уставка не пишется как база", function () {
+  assert.strictEqual(dev["office-tariff-window/base_setpoint"], undefined);
+  assert.strictEqual(dev["wbsc_office2/target_temperature"], "");
 });
 
 Date.now = realNow;

@@ -60,6 +60,14 @@ var ZONE_PEAK = 'пик';
 var ZONE_SEMI = 'полупик';
 var ZONE_NIGHT = 'ночь';
 
+// Границы окон для nextSwitch — тоже из PEAK, чтобы расписание жило в одном месте.
+var EDGES = [];
+for (var EDGE_I = 0; EDGE_I < PEAK.length; EDGE_I++) {
+    EDGES.push(PEAK[EDGE_I][0]);
+    EDGES.push(PEAK[EDGE_I][1]);
+}
+EDGES.sort(function (a, b) { return a - b; });
+
 function inRanges(minutes, ranges) {
     for (var i = 0; i < ranges.length; i++) {
         if (minutes >= ranges[i][0] && minutes < ranges[i][1]) {
@@ -92,12 +100,13 @@ function toTimeStr(totalMinutes) {
 // Ключ текущего окна пика: дата плюс начало окна. Нужен, чтобы ручная правка
 // в пике действовала до конца именно этого окна, а не «навсегда» и не
 // сбрасывалась рестартом правила. Вне пика — пустая строка.
+// Расписание берётся из PEAK: вторая копия интервалов разошлась бы с ним
+// молча при смене тарифных окон.
 function peakWindowKey(minutes, dayKey) {
-    if (inRanges(minutes, [[8 * 60, 11 * 60]])) {
-        return dayKey + '#08:00';
-    }
-    if (inRanges(minutes, [[20 * 60, 22 * 60]])) {
-        return dayKey + '#20:00';
+    for (var i = 0; i < PEAK.length; i++) {
+        if (minutes >= PEAK[i][0] && minutes < PEAK[i][1]) {
+            return dayKey + '#' + toTimeStr(PEAK[i][0]);
+        }
     }
     return '';
 }
@@ -126,20 +135,19 @@ function setpointFor(zone, base, yielded) {
 // на два часа и выглядит как сбой расчёта.
 function nextSwitch(minutes) {
     var backNow = zoneAt(minutes) !== ZONE_PEAK;
-    var edges = [8 * 60, 11 * 60, 20 * 60, 22 * 60];
-    for (var i = 0; i < edges.length; i++) {
-        if (edges[i] > minutes) {
+    for (var i = 0; i < EDGES.length; i++) {
+        if (EDGES[i] > minutes) {
             return {
-                minutes: edges[i],
-                back: zoneAt(edges[i]) !== ZONE_PEAK,
+                minutes: EDGES[i],
+                back: zoneAt(EDGES[i]) !== ZONE_PEAK,
                 backNow: backNow,
                 tomorrow: false
             };
         }
     }
     return {
-        minutes: edges[0] + 1440,
-        back: zoneAt(edges[0]) !== ZONE_PEAK,
+        minutes: EDGES[0] + 1440,
+        back: zoneAt(EDGES[0]) !== ZONE_PEAK,
         backNow: backNow,
         tomorrow: true
     };
@@ -253,6 +261,19 @@ function writeSetpoint(value) {
     return true;
 }
 
+// Человеческая причина решения — из тех же входов, что и уставка.
+function reasonFor(zone, automatic, yielded, disabled) {
+    if (!automatic) {
+        return disabled ? 'автоматика выключена' : 'ручной режим до конца суток';
+    }
+    if (zone === ZONE_PEAK) {
+        return yielded ? 'ручная правка в пике, уставку не меняю'
+                       : 'пик тарифа: уставка ' + CFG.peakSetpoint + ' °C';
+    }
+    return zone === ZONE_NIGHT ? 'ночь: уставка по термостату'
+                               : 'полупик: уставка по термостату';
+}
+
 function tick() {
     var localMs = Date.now() + CFG.tzOffsetMin * 60000;
     var minutes = localMinutesOfDay(localMs);
@@ -282,7 +303,7 @@ function tick() {
     // Числом, а не строкой: range-контрол может отдать '5', а сравнение
     // '5' === 5 ложно, и правило писало бы в чужой топик каждые 30 секунд.
     var setpoint = Number(raw);
-    if (!isFinite(setpoint)) {
+    if (!isFinite(setpoint) || setpoint <= 0) {
         setCell('reason', 'уставка сценария недостоверна: ' + raw);
         setCell('next_event', '');
         return;
@@ -306,59 +327,54 @@ function tick() {
 
     var zone = zoneAt(minutes);
     var peakKey = peakWindowKey(minutes, key);
-    var base = baseOrDefault(dev[CFG.dev + '/base_setpoint']);
+    var cellBase = Number(dev[CFG.dev + '/base_setpoint']);
+    var baseKnown = isFinite(cellBase) && cellBase > 0;
+    var base = baseOrDefault(cellBase);
     var yielded = peakKey !== '' && dev[CFG.dev + '/peak_yield'] === peakKey;
+    var changedByHand = state.lastSetpoint !== undefined && state.lastSetpoint !== setpoint;
 
-    // База: вне пика — то, что сейчас стоит на сценарии. В пике база не
-    // обновляется, иначе защитные 5 °C стали бы «уставкой владельца».
-    if (zone !== ZONE_PEAK && setpoint !== CFG.peakSetpoint) {
+    if (zone !== ZONE_PEAK) {
+        // Вне пика база — то, что стоит на сценарии. Защитные 5 °C базой не
+        // считаются: это либо наш же след после рестарта, либо намеренные
+        // 5 °C, и во втором случае они уже лежат в ячейке.
+        if (setpoint !== CFG.peakSetpoint) {
+            base = setpoint;
+            baseKnown = true;
+            setCell('base_setpoint', String(base));
+        } else if (!baseKnown) {
+            base = CFG.baseFallback;
+            setCell('base_setpoint', String(base));
+        }
+    } else if (!baseKnown) {
+        // Первый запуск пришёлся на пик, базы ещё нет. Понижать не с чем
+        // сравнивать: принимаю текущую уставку за базовую и это окно не
+        // трогаю, иначе после пика владельцу вернулось бы не его значение.
         base = setpoint;
-        setCell('base_setpoint', String(setpoint));
-    }
-
-    // Ручная правка в пике: человек поменял уставку, пока правило дежурило.
-    // Считается только настоящее изменение на глазах правила (было 10, стало
-    // 12), а не «первый тик после рестарта»: там lastSetpoint ещё undefined,
-    // и правило просто выставит защитную уставку.
-    if (zone === ZONE_PEAK && !yielded &&
-            state.lastSetpoint !== undefined &&
-            state.lastSetpoint !== setpoint &&
-            setpoint !== CFG.peakSetpoint) {
-        base = setpoint;
-        setCell('base_setpoint', String(setpoint));
+        baseKnown = true;
+        setCell('base_setpoint', String(base));
         setCell('peak_yield', peakKey);
         yielded = true;
+        log.info('офис по тарифу: базы нет, в пике принята текущая уставка ' +
+            setpoint + ' °C как базовая');
+    } else if (changedByHand && setpoint !== CFG.peakSetpoint) {
+        // Ручная правка в пике: и первая, и повторная после неё. Любое
+        // значение, выставленное человеком, становится базой и не откатывается.
+        base = setpoint;
+        setCell('base_setpoint', String(base));
+        if (!yielded) {
+            setCell('peak_yield', peakKey);
+            yielded = true;
+        }
         log.info('офис по тарифу: уставка изменена руками в пике (' + setpoint +
             ' °C), до конца окна не понижаю');
     }
 
     var automatic = dev[CFG.dev + '/enabled'] !== false && dev[CFG.dev + '/manual'] !== true;
-    var want;
-    var reason;
-
-    if (!automatic) {
-        want = base;
-        reason = dev[CFG.dev + '/enabled'] === false
-            ? 'автоматика выключена'
-            : 'ручной режим до конца суток';
-    } else if (zone === ZONE_PEAK) {
-        if (yielded) {
-            want = base;
-            reason = 'ручная правка в пике, уставку не меняю';
-        } else {
-            want = CFG.peakSetpoint;
-            reason = 'пик тарифа: уставка ' + CFG.peakSetpoint + ' °C';
-        }
-    } else {
-        want = base;
-        reason = zone === ZONE_NIGHT ? 'ночь: уставка по термостату'
-                                     : 'полупик: уставка по термостату';
-    }
+    var want = automatic ? setpointFor(zone, base, yielded) : base;
+    var reason = reasonFor(zone, automatic, yielded, dev[CFG.dev + '/enabled'] === false);
 
     setCell('zone', zone);
     setCell('heating_allowed', true);
-    setCell('base_setpoint', String(base));
-    setCell('setpoint_now', String(want));
     setCell('reason', reason);
     if (peakKey === '') {
         setCell('peak_yield', '');               // окно сменилось — правка исчерпана
@@ -372,11 +388,14 @@ function tick() {
     state.lastSetpoint = setpoint;
 
     if (setpoint === want) {
+        setCell('setpoint_now', String(want));
         return;
     }
     if (!writeSetpoint(want)) {
-        return;                                  // не принялось — попробуем на следующем тике
+        // Витрина не должна показывать уставку, которую сценарий не принял.
+        return;
     }
+    setCell('setpoint_now', String(want));
     if (reason !== state.lastReason) {
         state.lastReason = reason;
         log.info('офис по тарифу: уставка ' + want + ' °C (' + reason + ')');
