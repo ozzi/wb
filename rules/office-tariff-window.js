@@ -351,6 +351,7 @@ function tick() {
         // нет). За базу их принимать нельзя, иначе офис с химией бассейна
         // останется на 5 °C навсегда. Как и вне пика — fallback.
         base = CFG.baseFallback;
+        baseKnown = true;
         setCell('base_setpoint', String(base));
         log.info('офис по тарифу: базы нет, на канале защитные ' + setpoint +
             ' °C — принимаю базой ' + base + ' °C');
