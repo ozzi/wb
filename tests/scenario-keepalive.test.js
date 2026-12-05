@@ -22,7 +22,7 @@ var OFFICE_ENABLED = "wbsc_office2/rule_enabled";
 var OFFICE_ERR = "wb-m1w2_118/External Sensor 1#error";
 var HEN_ENABLED = "wbsc_henhouse2/rule_enabled";
 var HEN_ERR = "wb-m1w2_33/External Sensor 1#error";
-var HEAT_ALLOWED = "kuryatnik-termo-dayoff/heating_allowed";
+var HEAT_ALLOWED = "henhouse-tariff-window/heating_allowed";
 var OFFICE_HEAT_ALLOWED = "office-tariff-window/heating_allowed";
 
 // Свежее окружение: заглушки wb-rules, пустые dev/store, загрузка правила.
@@ -313,7 +313,7 @@ check("курятник: днём молчит, вечером лечит нез
   assert.strictEqual(e.store["henhouse_autoOff"], "1");
 
   e.dev[HEN_ERR] = "";
-  e.dev[HEAT_ALLOWED] = false;   // день, сценарий выключен штатным правилом
+  e.dev[HEAT_ALLOWED] = false;   // нагрев запрещён штатным режимом
   e.tick();
   assert.strictEqual(state(e, "henhouse"), S.SUPPRESSED);
   assert.strictEqual(alert(e, "henhouse"), 0, "ложных дневных пушей нет");

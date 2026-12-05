@@ -11,11 +11,12 @@
 // но тарифные зоны общие. Для курятника защитная уставка 8 °C, а не 5 °C.
 //
 // Почему для курятника уставка, а не выключение сценария: до v3 днём с
-// восхода до заката его сценарий выключало отдельное правило
-// kuryatnik-termo-dayoff.js (открывали лаз для выгула, а вместе с ним —
-// продых). 04-05.12.2026 это дало за сутки падение с 13 до 1.9 °C. Минимум
-// канала сценария — 5 °C, поэтому днём нужен свой пол: птица должна иметь
-// сухое место не ниже 8 °C даже при открытом лазе.
+// восхода до заката его сценарий выключало правило kuryatnik-termo-dayoff.js
+// (открывали лаз для выгула, а вместе с ним — продых). 04-05.12.2026 это дало
+// за сутки падение с 13 до 1.9 °C. Минимум канала сценария — 5 °C, поэтому
+// днём нужен свой пол: птица должна иметь сухое место не ниже 8 °C даже при
+// открытом лазе. Правило удалено вместе с v3: единственный писатель
+// rule_enabled/реле — сценарий wb-scenarios.
 //
 // Почему уставка, а не выключение сценария (офис, v1 выключал rule_enabled):
 // в офисе хранится химия для бассейна, и «совсем без отопления» — это риск.
@@ -54,11 +55,13 @@
 var CFG = {
     tzOffsetMin: 240,                    // Самара, UTC+4
     tickMs: 30 * 1000,
-    // Помещения. vd — VD сценария термостата (wb-scenarios), dev — свой VD
-    // правила (значения его ячеек переживают рестарт wb-rules).
+    // Помещения. key — имя для логов, vd — VD сценария термостата
+    // (wb-scenarios), dev — свой VD правила (значения его ячеек переживают
+    // рестарт wb-rules).
     zones: [
         {
             key: 'office',
+            logLabel: 'офис',
             title: 'Офис: тарифные зоны',
             vd: 'wbsc_office2',
             dev: 'office-tariff-window',
@@ -67,6 +70,7 @@ var CFG = {
         },
         {
             key: 'henhouse',
+            logLabel: 'курятник',
             title: 'Курятник: тарифные зоны',
             vd: 'wbsc_henhouse2',
             dev: 'henhouse-tariff-window',
@@ -267,6 +271,7 @@ function makeVd(z) {
     });
     states[z.key] = {
         lastSetpoint: undefined,   // уставка, которую видели на прошлом тике
+        lastWritten: undefined,    // что правило само записало последним тиком
         lastReason: '',
         noScenario: false,         // внешний канал target_temperature не виден
         warnKey: ''                // чтобы не сыпать warning каждый тик
@@ -297,12 +302,13 @@ function writeSetpoint(z, value) {
         var key = z.vd + ':' + value;
         if (st.warnKey !== key) {
             st.warnKey = key;
-            log.warning(z.key + ' по тарифу: сценарий не принял уставку ' + value +
+            log.warning(z.logLabel + ' по тарифу: сценарий не принял уставку ' + value +
                 ' (на шине ' + now + ')');
         }
         return false;
     }
     st.warnKey = '';
+    st.lastWritten = value;
     return true;
 }
 
@@ -319,7 +325,7 @@ function reasonFor(z, zone, automatic, yielded, disabled) {
                                : 'полупик: уставка по термостату';
 }
 
-function tickZone(z) {
+function tickZone(z, record) {
     var st = states[z.key];
     var localMs = Date.now() + CFG.tzOffsetMin * 60000;
     var minutes = localMinutesOfDay(localMs);
@@ -335,7 +341,7 @@ function tickZone(z) {
         setCell(z, 'next_event', '');
         if (!st.noScenario) {
             st.noScenario = true;
-            log.error(z.key + ' по тарифу: не найден ' + z.vd + '/target_temperature — ' +
+            log.error(z.logLabel + ' по тарифу: не найден ' + z.vd + '/target_temperature — ' +
                 'понижение уставки не работает');
         }
         return;
@@ -343,7 +349,20 @@ function tickZone(z) {
     if (st.noScenario) {
         st.noScenario = false;
         st.lastReason = '';
-        log.info(z.key + ' по тарифу: сценарий снова виден, управление восстановлено');
+        // Уставка из прошлой жизни канала — это не ручная правка: сбрасываем
+        // память, иначе первое чтение после восстановления перезапишет базу.
+        st.lastSetpoint = undefined;
+        log.info(z.logLabel + ' по тарифу: сценарий снова виден, управление восстановлено');
+    }
+
+    // Сценарий мог выключиться снаружи (выключили руками, сторож встал
+    // в тормоз, чужое правило). Писать уставку в выключенный сценарий
+    // бессмысленно, а витрина не должна показывать штатную работу.
+    var ruleEnabled = dev[z.vd + '/rule_enabled'];
+    if (ruleEnabled === 0 || ruleEnabled === false) {
+        setCell(z, 'reason', 'сценарий ' + z.vd + ' выключен (rule_enabled = 0)');
+        setCell(z, 'next_event', '');
+        return;
     }
 
     // Числом, а не строкой: range-контрол может отдать '5', а сравнение
@@ -365,7 +384,7 @@ function tickZone(z) {
         } else if (manualDay !== key) {
             setCell(z, 'manual', false);             // сутки сменились
             setCell(z, 'manual_day', '');
-            log.info(z.key + ' по тарифу: ручной режим сброшен, новые сутки ' + key);
+            log.info(z.logLabel + ' по тарифу: ручной режим сброшен, новые сутки ' + key);
         }
     } else if (manualDay) {
         setCell(z, 'manual_day', '');                // выключили руками
@@ -377,30 +396,38 @@ function tickZone(z) {
     var baseKnown = isFinite(cellBase) && cellBase > 0;
     var base = baseOrDefault(cellBase, z.fallback);
     var yielded = peakKey !== '' && dev[z.dev + '/peak_yield'] === peakKey;
+    var inPeak = zone === ZONE_PEAK;
     var changedByHand = st.lastSetpoint !== undefined && st.lastSetpoint !== setpoint;
+    // Что считается ручной правкой: правило само пишет уставку только при
+    // входе в пик (понижение до защитной) и при выходе (возврат базы).
+    // Изменение внутри пика без участия правила — это человек.
+    var isPeakValue = setpoint === z.peakSetpoint;
 
     if (zone !== ZONE_PEAK) {
-        // Вне пика база — то, что стоит на сценарии. Защитная уставка базой не
-        // считается: это либо наш же след после рестарта, либо намеренно
-        // выставленное защитное значение, и во втором случае оно уже лежит
-        // в ячейке.
-        if (setpoint !== z.peakSetpoint) {
+        // Вне пика база — то, что стоит на сценарии. Остаток окна пика
+        // (правило само поставило защитную уставку в пике и ещё не вернуло
+        // базу) базой не становится. Отличаем по трём признакам сразу: на
+        // канале ровно защитная уставка, в ячейке другая база, и последняя
+        // запись правила была защитной уставкой (вход в этот пик).
+        var isTail = isPeakValue && baseKnown && cellBase !== setpoint &&
+            st.lastWritten === z.peakSetpoint;
+        if (!isTail) {
             base = setpoint;
             baseKnown = true;
             setCell(z, 'base_setpoint', String(base));
-        } else if (!baseKnown) {
-            base = z.fallback;
-            setCell(z, 'base_setpoint', String(base));
+            setCell(z, 'peak_yield', '');        // вне пика правка исчерпана
         }
-    } else if (!baseKnown && setpoint === z.peakSetpoint) {
-        // Базы нет, а на канале уже защитная уставка: это может быть наш же
-        // след после потери ячейки (значение канала рестарт переживает,
-        // ячейка — нет). За базу её принимать нельзя, иначе помещение
-        // останется на защитном значении навсегда. Как и вне пика — fallback.
+    } else if (!baseKnown && isPeakValue) {
+        // Базы нет, а на канале защитная уставка — след после потери ячейки
+        // (значение канала рестарт переживает, ячейка — нет). За базу её
+        // принимать нельзя, иначе помещение останется на защитном значении
+        // навсегда. Как и вне пика — fallback.
         base = z.fallback;
         baseKnown = true;
         setCell(z, 'base_setpoint', String(base));
-        log.info(z.key + ' по тарифу: базы нет, на канале защитные ' + setpoint +
+        setCell(z, 'peak_yield', peakKey);
+        yielded = true;
+        log.info(z.logLabel + ' по тарифу: базы нет, на канале след ' + setpoint +
             ' °C — принимаю базой ' + base + ' °C');
     } else if (!baseKnown) {
         // Первый запуск пришёлся на пик, базы ещё нет. Понижать не с чем
@@ -411,18 +438,19 @@ function tickZone(z) {
         setCell(z, 'base_setpoint', String(base));
         setCell(z, 'peak_yield', peakKey);
         yielded = true;
-        log.info(z.key + ' по тарифу: базы нет, в пике принята текущая уставка ' +
+        log.info(z.logLabel + ' по тарифу: базы нет, в пике принята текущая уставка ' +
             setpoint + ' °C как базовая');
-    } else if (changedByHand && setpoint !== z.peakSetpoint) {
-        // Ручная правка в пике: и первая, и повторная после неё. Любое
-        // значение, выставленное человеком, становится базой и не откатывается.
+    } else if (!isPeakValue && st.lastSetpoint !== undefined &&
+            st.lastSetpoint !== setpoint) {
+        // Изменилось внутри пика: человек поднял или опустил уставку.
+        // Значение становится базой и до конца окна не откатывается.
         base = setpoint;
         setCell(z, 'base_setpoint', String(base));
         if (!yielded) {
             setCell(z, 'peak_yield', peakKey);
             yielded = true;
         }
-        log.info(z.key + ' по тарифу: уставка изменена руками в пике (' + setpoint +
+        log.info(z.logLabel + ' по тарифу: уставка изменена руками в пике (' + setpoint +
             ' °C), до конца окна не понижаю');
     }
 
@@ -442,7 +470,11 @@ function tickZone(z) {
         (next.back ? 'вернуть уставку ' + base + ' ' : 'понизить уставку до ' +
             z.peakSetpoint + ' ') + toTimeStr(next.minutes));
 
-    st.lastSetpoint = setpoint;
+    // В окне загрузки (record === false) уставку не запоминаем: иначе значение,
+    // прочитанное до того, как сценарий устоится, выдаст себя за ручную правку.
+    if (record !== false) {
+        st.lastSetpoint = setpoint;
+    }
 
     if (setpoint === want) {
         setCell(z, 'setpoint_now', String(want));
@@ -455,13 +487,19 @@ function tickZone(z) {
     setCell(z, 'setpoint_now', String(want));
     if (reason !== st.lastReason) {
         st.lastReason = reason;
-        log.info(z.key + ' по тарифу: уставка ' + want + ' °C (' + reason + ')');
+        log.info(z.logLabel + ' по тарифу: уставка ' + want + ' °C (' + reason + ')');
     }
 }
 
-function tick() {
+// record === false — окно загрузки: увиденные уставки не запоминаем.
+// Отказ одной зоны не должен останавливать вторую: исключение ловим на зону.
+function tick(record) {
     for (var i = 0; i < CFG.zones.length; i++) {
-        tickZone(CFG.zones[i]);
+        try {
+            tickZone(CFG.zones[i], record);
+        } catch (e) {
+            log.error(CFG.zones[i].logLabel + ' по тарифу: ошибка тика — ' + e);
+        }
     }
 }
 
@@ -479,7 +517,7 @@ for (var WI = 0; WI < CFG.zones.length; WI++) {
 defineRule('office-tariff-window-immediate', {
     whenChanged: watchTopics,
     then: function () {
-        tick();
+        tick(false);                 // в окне загрузки уставку не запоминаем
     }
 });
 
@@ -488,10 +526,10 @@ defineRule('office-tariff-window-immediate', {
 // в прошлом окне, и потом принимает её за ручную правку. Через CFG.tickMs
 // состояние уже соответствует «как было до окна». Пока ждём — дёргаем tick
 // только по событиям переключателей, но не помним, что видели уставку
-// (st.lastSetpoint не обновлён = первое чтение не считается правкой).
-// Таймер в wb-rules — setTimeout (как в остальных домашних правилах);
-// в тестах он заглушка, тест вызывает tick() сам.
-setTimeout(tick, CFG.tickMs);
+// (tick(false) не обновляет st.lastSetpoint = первое чтение не считается
+// правкой). Таймер в wb-rules — setTimeout (как в остальных домашних
+// правилах); в тестах он заглушка, тест вызывает tick() сам.
+setTimeout(function () { tick(true); }, CFG.tickMs);
 
 // Для тестов в node (tests/office-tariff-window.test.js): на контроллере
 // module отсутствует, экспорт не мешает.

@@ -217,9 +217,16 @@ function setClock(hhmm) {
 function reset() {
   var k;
   for (k in dev) { delete dev[k]; }
+  // После запуска правила объявленные им VD уже на шине со значениями по
+  // умолчанию (enabled = 1 и т.д.). Восстанавливаем их, как в жизни.
+  for (k in m.states) {
+    dev[m.CFG.zones.filter(function (z) { return z.key === k; })[0].dev + "/enabled"] = true;
+    dev[m.CFG.zones.filter(function (z) { return z.key === k; })[0].dev + "/manual"] = false;
+  }
   var keys = Object.keys(m.states);
   for (var i = 0; i < keys.length; i++) {
     m.states[keys[i]].lastSetpoint = undefined;
+    m.states[keys[i]].lastWritten = undefined;
     m.states[keys[i]].lastReason = "";
     m.states[keys[i]].noScenario = false;
   }
@@ -293,23 +300,99 @@ check("первый запуск в пике не затирает уставк�
   assert.strictEqual(dev[HENHOUSE_VD + "/base_setpoint"], "11");
 });
 
-// База потеряна (ячейка пуста), а на канале уже защитная уставка — это наш след.
+// Рестарт правила: память пуста, база лежит в ячейке, на канале защитная
+// уставка от прошлого окна. Старт пришёлся на полупик — база не теряется.
 reset();
-setClock("21:00");
+setClock("12:00");
 dev[OFFICE + "/target_temperature"] = 5;
 dev[HENHOUSE + "/target_temperature"] = 8;
 m.tick();
-check("защитные уставки при пустой базе в пике не становятся базой", function () {
+dev[OFFICE + "/target_temperature"] = 10;
+dev[HENHOUSE + "/target_temperature"] = 13;
+m.tick();
+check("старт в полупике: защитную уставку без памяти не записываем базой", function () {
   assert.strictEqual(dev[OFFICE_VD + "/base_setpoint"], "10");
   assert.strictEqual(dev[HENHOUSE_VD + "/base_setpoint"], "13");
-  assert.strictEqual(dev[OFFICE_VD + "/peak_yield"], undefined);
-  assert.strictEqual(dev[HENHOUSE_VD + "/peak_yield"], undefined);
+});
+setClock("21:00");
+dev[OFFICE + "/target_temperature"] = 10;
+dev[HENHOUSE + "/target_temperature"] = 13;
+m.tick();
+m.tick();
+check("тик в пике не портит базу, даже если помнит защитное значение", function () {
+  assert.strictEqual(dev[OFFICE_VD + "/base_setpoint"], "10");
+  assert.strictEqual(dev[HENHOUSE_VD + "/base_setpoint"], "13");
+});
+check("в пике база остаётся, защитные уставки базой не становятся", function () {
+  assert.strictEqual(dev[OFFICE_VD + "/base_setpoint"], "10");
+  assert.strictEqual(dev[HENHOUSE_VD + "/base_setpoint"], "13");
+  assert.ok(!dev[OFFICE_VD + "/peak_yield"]);
+  assert.ok(!dev[HENHOUSE_VD + "/peak_yield"]);
 });
 setClock("12:00");
+// Меньше 30 с с последнего изменения: правило ещё помнит прежнюю уставку и
+// честно считает защитную на канале своей записью. Дальше — обычный цикл.
+m.tick();
 m.tick();
 check("после пика возвращаются резервы 10 и 13, а не защитные", function () {
   assert.strictEqual(dev[OFFICE + "/target_temperature"], 10);
   assert.strictEqual(dev[HENHOUSE + "/target_temperature"], 13);
+});
+
+// Замечание ревью: 8 °C — рабочая уставка курятника, её можно держать постоянно.
+reset();
+setClock("12:00");
+dev[OFFICE + "/rule_enabled"] = 1;
+dev[HENHOUSE + "/rule_enabled"] = 1;
+dev[OFFICE + "/target_temperature"] = 0;
+dev[HENHOUSE + "/target_temperature"] = 0;
+m.tick();
+dev[OFFICE + "/target_temperature"] = 10;
+dev[HENHOUSE + "/target_temperature"] = 13;
+m.tick();
+dev[OFFICE + "/target_temperature"] = 5;
+dev[HENHOUSE + "/target_temperature"] = 8;
+m.tick();
+check("8 °C, выставленные человеком вне пика, становятся базой курятника", function () {
+  assert.strictEqual(dev[HENHOUSE_VD + "/base_setpoint"], "8");
+  assert.strictEqual(dev[HENHOUSE + "/target_temperature"], 8);
+});
+dev[HENHOUSE + "/target_temperature"] = 8;
+m.tick();
+check("правило не перезаписывает постоянные 8 °C своей базой", function () {
+  assert.strictEqual(dev[HENHOUSE + "/target_temperature"], 8);
+});
+setClock("09:00");
+m.tick();
+check("в пике уставка 8 °C считается равной защитной и остаётся", function () {
+  assert.strictEqual(dev[HENHOUSE + "/target_temperature"], 8);
+  assert.strictEqual(dev[HENHOUSE_VD + "/reason"], "пик тарифа: уставка 8 °C");
+});
+setClock("12:00");
+m.tick();
+check("после пика база 8 °C возвращается, а не 13", function () {
+  assert.strictEqual(dev[HENHOUSE + "/target_temperature"], 8);
+});
+
+// Сценарий выключен снаружи (руками, сторож в тормозе): правило не пишет
+// в него и честно говорит об этом в витрине.
+reset();
+setClock("12:00");
+dev[OFFICE + "/rule_enabled"] = 1;
+dev[HENHOUSE + "/rule_enabled"] = 0;
+dev[OFFICE + "/target_temperature"] = 10;
+dev[HENHOUSE + "/target_temperature"] = 13;
+m.tick();
+check("выключенный сценарий: витрина говорит правду, уставка не пишется", function () {
+  assert.strictEqual(dev[HENHOUSE_VD + "/reason"],
+    "сценарий wbsc_henhouse2 выключен (rule_enabled = 0)");
+  assert.strictEqual(dev[HENHOUSE + "/target_temperature"], 13);
+  assert.strictEqual(dev[OFFICE + "/target_temperature"], 10);
+});
+dev[HENHOUSE + "/rule_enabled"] = 1;
+m.tick();
+check("сценарий снова включён: управление возобновляется", function () {
+  assert.strictEqual(dev[HENHOUSE_VD + "/reason"], "полупик: уставка по термостату");
 });
 
 // Пустая или нулевая уставка сценария — не значение.
