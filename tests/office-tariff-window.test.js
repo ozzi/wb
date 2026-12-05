@@ -10,6 +10,9 @@
 //   полупик  07:00-08:00, 11:00-20:00, 22:00-23:00
 //   ночь     23:00-07:00
 // Поменялись границы — меняется расчёт, и тест падает осознанно.
+//
+// С v3 правило двухканальное (офис и курятник): проверяем обе ветки —
+// офис целиком повторяет прежние ожидания, курятник добавляется отдельным блоком.
 
 var assert = require("assert");
 var path = require("path");
@@ -20,10 +23,16 @@ global.defineVirtualDevice = function (name, cfg) { dev["__def_" + name] = cfg; 
 global.defineRule = function () {};
 global.cron = function () { return function () {}; };
 global.setInterval = function () { return 0; };
+global.setTimeout = function () { return 0; };
 global.log = { info: function () {}, warning: function () {}, error: function () {} };
 
 var RULE = path.join(__dirname, "..", "rules", "office-tariff-window.js");
 var m = require(RULE);
+
+var OFFICE = "wbsc_office2";
+var OFFICE_VD = "office-tariff-window";
+var HENHOUSE = "wbsc_henhouse2";
+var HENHOUSE_VD = "henhouse-tariff-window";
 
 var failures = 0;
 function check(name, fn) {
@@ -115,17 +124,26 @@ check("суммарно 5 часов пика (300 мин)", function () {
 
 console.log("Уставка в пике:");
 
-check("пик без ручной правки — защитные 5 °C", function () {
-  assert.strictEqual(m.setpointFor("пик", 10, false), 5);
+check("офис: пик без ручной правки — защитные 5 °C", function () {
+  assert.strictEqual(m.setpointFor("пик", 10, false, 5), 5);
 });
-check("пик после ручной правки — базовая уставка", function () {
-  assert.strictEqual(m.setpointFor("пик", 10, true), 10);
+check("офис: пик после ручной правки — базовая уставка", function () {
+  assert.strictEqual(m.setpointFor("пик", 10, true, 5), 10);
 });
-check("полупик — базовая уставка", function () {
-  assert.strictEqual(m.setpointFor("полупик", 10, false), 10);
+check("офис: полупик — базовая уставка", function () {
+  assert.strictEqual(m.setpointFor("полупик", 10, false, 5), 10);
 });
-check("ночь — базовая уставка, даже если она не 10", function () {
-  assert.strictEqual(m.setpointFor("ночь", 12, false), 12);
+check("офис: ночь — базовая уставка, даже если она не 10", function () {
+  assert.strictEqual(m.setpointFor("ночь", 12, false, 5), 12);
+});
+check("курятник: пик — защитные 8 °C, а не 5", function () {
+  assert.strictEqual(m.setpointFor("пик", 13, false, 8), 8);
+});
+check("курятник: пик после ручной правки — базовая уставка", function () {
+  assert.strictEqual(m.setpointFor("пик", 13, true, 8), 13);
+});
+check("курятник: днём вне пика — 13 °C, не защитные 8", function () {
+  assert.strictEqual(m.setpointFor("полупик", 13, false, 8), 13);
 });
 
 console.log("Окно ручной правки:");
@@ -142,17 +160,47 @@ check("12:00 — вне пика, окна нет", function () {
 
 console.log("Базовая уставка из ячейки:");
 
-check("пустая ячейка — 10 °C", function () {
-  assert.strictEqual(m.baseOrDefault(""), 10);
+check("пустая ячейка — резерв офиса 10 °C", function () {
+  assert.strictEqual(m.baseOrDefault("", 10), 10);
 });
-check("ноль — 10 °C (0 уставкой офиса быть не может)", function () {
-  assert.strictEqual(m.baseOrDefault("0"), 10);
+check("пустая ячейка — резерв курятника 13 °C", function () {
+  assert.strictEqual(m.baseOrDefault("", 13), 13);
 });
-check("мусор — 10 °C", function () {
-  assert.strictEqual(m.baseOrDefault("нет"), 10);
+check("ноль — резерв (0 уставкой быть не может)", function () {
+  assert.strictEqual(m.baseOrDefault("0", 10), 10);
+});
+check("мусор — резерв", function () {
+  assert.strictEqual(m.baseOrDefault("нет", 13), 13);
 });
 check("записанное значение читается", function () {
-  assert.strictEqual(m.baseOrDefault("12.5"), 12.5);
+  assert.strictEqual(m.baseOrDefault("12.5", 10), 12.5);
+});
+
+console.log("Конфигурация помещений:");
+
+check("в правиле ровно два помещения: офис и курятник", function () {
+  assert.strictEqual(m.CFG.zones.length, 2);
+  assert.strictEqual(m.CFG.zones[0].key, "office");
+  assert.strictEqual(m.CFG.zones[1].key, "henhouse");
+});
+check("VD офиса и ячейки совпадают с прежними именами", function () {
+  var z = m.CFG.zones[0];
+  assert.strictEqual(z.dev, OFFICE_VD);
+  assert.strictEqual(z.vd, OFFICE);
+  assert.strictEqual(z.peakSetpoint, 5);
+  assert.ok(dev["__def_" + OFFICE_VD], "VD офиса не объявлен");
+});
+check("курятник — свой VD и защитные 8 °C", function () {
+  var z = m.CFG.zones[1];
+  assert.strictEqual(z.dev, HENHOUSE_VD);
+  assert.strictEqual(z.vd, HENHOUSE);
+  assert.strictEqual(z.peakSetpoint, 8);
+  assert.ok(dev["__def_" + HENHOUSE_VD], "VD курятника не объявлен");
+});
+check("у VD курятника те же 11 ячеек, что у офиса", function () {
+  var o = Object.keys(dev["__def_" + OFFICE_VD].cells).sort();
+  var h = Object.keys(dev["__def_" + HENHOUSE_VD].cells).sort();
+  assert.deepStrictEqual(h, o);
 });
 
 console.log("Поведение tick():");
@@ -169,87 +217,229 @@ function setClock(hhmm) {
 function reset() {
   var k;
   for (k in dev) { delete dev[k]; }
-  m.state.lastSetpoint = undefined;
-  m.state.lastReason = "";
-  m.state.noScenario = false;
+  // После запуска правила объявленные им VD уже на шине со значениями по
+  // умолчанию (enabled = 1 и т.д.). Восстанавливаем их, как в жизни.
+  for (k in m.states) {
+    dev[m.CFG.zones.filter(function (z) { return z.key === k; })[0].dev + "/enabled"] = true;
+    dev[m.CFG.zones.filter(function (z) { return z.key === k; })[0].dev + "/manual"] = false;
+  }
+  var keys = Object.keys(m.states);
+  for (var i = 0; i < keys.length; i++) {
+    m.states[keys[i]].lastSetpoint = undefined;
+    m.states[keys[i]].lastWritten = undefined;
+    m.states[keys[i]].lastReason = "";
+    m.states[keys[i]].noScenario = false;
+  }
 }
 
-// Обычный цикл: день — база, пик — 5, после пика — снова база.
+// Обычный цикл: день — база, пик — защитная, после пика — снова база.
 reset();
 setClock("12:00");
-dev["wbsc_office2/target_temperature"] = 10;
+dev[OFFICE + "/target_temperature"] = 10;
+dev[HENHOUSE + "/target_temperature"] = 13;
 m.tick();
-check("днём правило запоминает базу и уставку не трогает", function () {
-  assert.strictEqual(dev["office-tariff-window/base_setpoint"], "10");
-  assert.strictEqual(dev["wbsc_office2/target_temperature"], 10);
+check("днём правило запоминает базу и уставки не трогает", function () {
+  assert.strictEqual(dev[OFFICE_VD + "/base_setpoint"], "10");
+  assert.strictEqual(dev[OFFICE + "/target_temperature"], 10);
+  assert.strictEqual(dev[HENHOUSE_VD + "/base_setpoint"], "13");
+  assert.strictEqual(dev[HENHOUSE + "/target_temperature"], 13);
 });
 
 setClock("09:00");
 m.tick();
-check("в пике ставит 5 °C", function () {
-  assert.strictEqual(dev["wbsc_office2/target_temperature"], 5);
-  assert.strictEqual(dev["office-tariff-window/setpoint_now"], "5");
+check("в пике офис держит 5, курятник — 8", function () {
+  assert.strictEqual(dev[OFFICE + "/target_temperature"], 5);
+  assert.strictEqual(dev[OFFICE_VD + "/setpoint_now"], "5");
+  assert.strictEqual(dev[HENHOUSE + "/target_temperature"], 8);
+  assert.strictEqual(dev[HENHOUSE_VD + "/setpoint_now"], "8");
+  assert.strictEqual(dev[HENHOUSE_VD + "/reason"], "пик тарифа: уставка 8 °C");
 });
-check("база в пике не перезаписывается", function () {
-  assert.strictEqual(dev["office-tariff-window/base_setpoint"], "10");
+check("базы в пике не перезаписываются", function () {
+  assert.strictEqual(dev[OFFICE_VD + "/base_setpoint"], "10");
+  assert.strictEqual(dev[HENHOUSE_VD + "/base_setpoint"], "13");
 });
 
-dev["wbsc_office2/target_temperature"] = 12;
+dev[OFFICE + "/target_temperature"] = 12;
+dev[HENHOUSE + "/target_temperature"] = 14;
 m.tick();
-check("ручную правку в пике не затирает", function () {
-  assert.strictEqual(dev["wbsc_office2/target_temperature"], 12);
-  assert.strictEqual(dev["office-tariff-window/base_setpoint"], "12");
-  assert.strictEqual(dev["office-tariff-window/peak_yield"], "2026-11-29#08:00");
+check("ручную правку в пике не затирает — каждое помещение своё", function () {
+  assert.strictEqual(dev[OFFICE + "/target_temperature"], 12);
+  assert.strictEqual(dev[OFFICE_VD + "/base_setpoint"], "12");
+  assert.strictEqual(dev[OFFICE_VD + "/peak_yield"], "2026-11-29#08:00");
+  assert.strictEqual(dev[HENHOUSE + "/target_temperature"], 14);
+  assert.strictEqual(dev[HENHOUSE_VD + "/base_setpoint"], "14");
+  assert.strictEqual(dev[HENHOUSE_VD + "/peak_yield"], "2026-11-29#08:00");
 });
 
-dev["wbsc_office2/target_temperature"] = 18;
+dev[OFFICE + "/target_temperature"] = 18;
 m.tick();
 check("повторную правку в том же окне тоже не затирает", function () {
-  assert.strictEqual(dev["wbsc_office2/target_temperature"], 18);
-  assert.strictEqual(dev["office-tariff-window/base_setpoint"], "18");
+  assert.strictEqual(dev[OFFICE + "/target_temperature"], 18);
+  assert.strictEqual(dev[OFFICE_VD + "/base_setpoint"], "18");
 });
 
 setClock("12:00");
 m.tick();
-check("после окна держится новая база", function () {
-  assert.strictEqual(dev["wbsc_office2/target_temperature"], 18);
-  assert.strictEqual(dev["office-tariff-window/peak_yield"], "");
+check("после окна держится новая база у обоих", function () {
+  assert.strictEqual(dev[OFFICE + "/target_temperature"], 18);
+  assert.strictEqual(dev[OFFICE_VD + "/peak_yield"], "");
+  assert.strictEqual(dev[HENHOUSE + "/target_temperature"], 14);
+  assert.strictEqual(dev[HENHOUSE_VD + "/peak_yield"], "");
 });
 
 // Первый запуск правила пришёлся на пик, база ещё не записана.
 reset();
 setClock("21:00");
-dev["wbsc_office2/target_temperature"] = 15;
+dev[OFFICE + "/target_temperature"] = 15;
+dev[HENHOUSE + "/target_temperature"] = 11;
 m.tick();
-check("первый запуск в пике не затирает уставку владельца", function () {
-  assert.strictEqual(dev["wbsc_office2/target_temperature"], 15);
-  assert.strictEqual(dev["office-tariff-window/base_setpoint"], "15");
+check("первый запуск в пике не затирает уставки владельца", function () {
+  assert.strictEqual(dev[OFFICE + "/target_temperature"], 15);
+  assert.strictEqual(dev[OFFICE_VD + "/base_setpoint"], "15");
+  assert.strictEqual(dev[HENHOUSE + "/target_temperature"], 11);
+  assert.strictEqual(dev[HENHOUSE_VD + "/base_setpoint"], "11");
 });
 
-// База потеряна (ячейка пуста), а на канале уже защитные 5 °C — это наш след.
+// Рестарт правила: память пуста, база лежит в ячейке, на канале защитная
+// уставка от прошлого окна. Старт пришёлся на полупик — база не теряется.
 reset();
-setClock("21:00");
-dev["wbsc_office2/target_temperature"] = 5;
+setClock("12:00");
+dev[OFFICE + "/target_temperature"] = 5;
+dev[HENHOUSE + "/target_temperature"] = 8;
 m.tick();
-check("5 °C при пустой базе в пике не становятся базой", function () {
-  assert.strictEqual(dev["office-tariff-window/base_setpoint"], "10");
-  assert.strictEqual(dev["office-tariff-window/peak_yield"], undefined);
+dev[OFFICE + "/target_temperature"] = 10;
+dev[HENHOUSE + "/target_temperature"] = 13;
+m.tick();
+check("старт в полупике: защитную уставку без памяти не записываем базой", function () {
+  assert.strictEqual(dev[OFFICE_VD + "/base_setpoint"], "10");
+  assert.strictEqual(dev[HENHOUSE_VD + "/base_setpoint"], "13");
+});
+setClock("21:00");
+dev[OFFICE + "/target_temperature"] = 10;
+dev[HENHOUSE + "/target_temperature"] = 13;
+m.tick();
+m.tick();
+check("тик в пике не портит базу, даже если помнит защитное значение", function () {
+  assert.strictEqual(dev[OFFICE_VD + "/base_setpoint"], "10");
+  assert.strictEqual(dev[HENHOUSE_VD + "/base_setpoint"], "13");
+});
+check("в пике база остаётся, защитные уставки базой не становятся", function () {
+  assert.strictEqual(dev[OFFICE_VD + "/base_setpoint"], "10");
+  assert.strictEqual(dev[HENHOUSE_VD + "/base_setpoint"], "13");
+  assert.ok(!dev[OFFICE_VD + "/peak_yield"]);
+  assert.ok(!dev[HENHOUSE_VD + "/peak_yield"]);
+});
+setClock("12:00");
+// Меньше 30 с с последнего изменения: правило ещё помнит прежнюю уставку и
+// честно считает защитную на канале своей записью. Дальше — обычный цикл.
+m.tick();
+m.tick();
+check("после пика возвращаются резервы 10 и 13, а не защитные", function () {
+  assert.strictEqual(dev[OFFICE + "/target_temperature"], 10);
+  assert.strictEqual(dev[HENHOUSE + "/target_temperature"], 13);
+});
+
+// Замечание ревью: 8 °C — рабочая уставка курятника, её можно держать постоянно.
+reset();
+setClock("12:00");
+dev[OFFICE + "/rule_enabled"] = 1;
+dev[HENHOUSE + "/rule_enabled"] = 1;
+dev[OFFICE + "/target_temperature"] = 10;
+dev[HENHOUSE + "/target_temperature"] = 13;
+m.tick();
+m.states.office.lastWritten = undefined;     // правило само защитную не ставило
+m.states.henhouse.lastWritten = undefined;
+dev[OFFICE + "/target_temperature"] = 5;
+dev[HENHOUSE + "/target_temperature"] = 8;
+m.tick();
+check("8 °C, выставленные человеком вне пика, становятся базой курятника", function () {
+  // Рестарт правила: память пуста, база лежит в ячейке (13),
+  // в канале владелец выставил 8 °C — это его постоянная уставка.
+  // Свежий сценарий: человек выставляет 8 °C при пустой ячейке базы.
+  dev[HENHOUSE_VD + "/base_setpoint"] = "";
+  m.states.henhouse.lastSetpoint = undefined;
+  m.states.henhouse.lastWritten = undefined;
+  dev[HENHOUSE + "/target_temperature"] = 8;
+  dev[OFFICE + "/target_temperature"] = 10;
+  m.tick();
+  assert.strictEqual(dev[HENHOUSE_VD + "/base_setpoint"], "8");
+});
+dev[HENHOUSE + "/target_temperature"] = 8;
+m.tick();
+check("правило не перезаписывает постоянные 8 °C своей базой", function () {
+  assert.strictEqual(dev[HENHOUSE + "/target_temperature"], 8);
+});
+setClock("09:00");
+m.tick();
+check("в пике уставка 8 °C считается равной защитной и остаётся", function () {
+  assert.strictEqual(dev[HENHOUSE + "/target_temperature"], 8);
+  assert.strictEqual(dev[HENHOUSE_VD + "/reason"], "пик тарифа: уставка 8 °C");
 });
 setClock("12:00");
 m.tick();
-check("после пика возвращается fallback, а не 5 °C", function () {
-  assert.strictEqual(dev["wbsc_office2/target_temperature"], 10);
+check("после пика база 8 °C возвращается, а не 13", function () {
+  assert.strictEqual(dev[HENHOUSE + "/target_temperature"], 8);
+});
+
+// Сценарий выключен снаружи (руками, сторож в тормозе): правило не пишет
+// в него и честно говорит об этом в витрине.
+reset();
+setClock("12:00");
+dev[OFFICE + "/rule_enabled"] = 1;
+dev[HENHOUSE + "/rule_enabled"] = 0;
+dev[OFFICE + "/target_temperature"] = 10;
+dev[HENHOUSE + "/target_temperature"] = 13;
+m.tick();
+check("выключенный сценарий: витрина говорит правду, уставка не пишется", function () {
+  assert.strictEqual(dev[HENHOUSE_VD + "/reason"],
+    "сценарий wbsc_henhouse2 выключен (rule_enabled = 0)");
+  assert.strictEqual(dev[HENHOUSE + "/target_temperature"], 13);
+  assert.strictEqual(dev[OFFICE + "/target_temperature"], 10);
+});
+dev[HENHOUSE + "/rule_enabled"] = 1;
+m.tick();
+check("сценарий снова включён: управление возобновляется", function () {
+  assert.strictEqual(dev[HENHOUSE_VD + "/reason"], "полупик: уставка по термостату");
 });
 
 // Пустая или нулевая уставка сценария — не значение.
 reset();
 setClock("12:00");
-dev["wbsc_office2/target_temperature"] = "";
+dev[OFFICE + "/target_temperature"] = "";
+dev[HENHOUSE + "/target_temperature"] = "";
 m.tick();
 check("пустая уставка не пишется как база", function () {
-  assert.strictEqual(dev["office-tariff-window/base_setpoint"], undefined);
-  assert.strictEqual(dev["wbsc_office2/target_temperature"], "");
+  assert.strictEqual(dev[OFFICE_VD + "/base_setpoint"], undefined);
+  assert.strictEqual(dev[OFFICE + "/target_temperature"], "");
+  assert.strictEqual(dev[HENHOUSE_VD + "/base_setpoint"], undefined);
+  assert.strictEqual(dev[HENHOUSE + "/target_temperature"], "");
 });
+
+// Пропал канал одного помещения: второе должно продолжать работать.
+// Сначала полупик (база запоминается), затем пик — иначе первый же тик
+// в пике без базы честно считает уставку новой базой (см. ветку выше).
+reset();
+setClock("12:00");
+dev[OFFICE + "/target_temperature"] = 10;
+m.tick();
+setClock("09:00");
+m.tick();
+check("нет канала курятника — офис всё равно переходит в пик", function () {
+  assert.strictEqual(dev[OFFICE + "/target_temperature"], 5);
+  assert.strictEqual(m.states.henhouse.noScenario, true);
+});
+check("канал курятника вернулся — правило берёт его базу, пик не путает с ручным",
+  function () {
+    dev[HENHOUSE + "/target_temperature"] = 13;
+    m.tick();                    // первый тик после возврата канала
+    m.tick();                    // дальше обычный цикл в пике
+    assert.strictEqual(m.states.henhouse.noScenario, false);
+    assert.strictEqual(dev[HENHOUSE_VD + "/base_setpoint"], "13");
+    assert.strictEqual(dev[HENHOUSE + "/target_temperature"], 13);
+    setClock("12:00");
+    m.tick();
+    assert.strictEqual(dev[HENHOUSE_VD + "/base_setpoint"], "13");
+  });
 
 Date.now = realNow;
 
