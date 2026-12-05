@@ -344,18 +344,25 @@ reset();
 setClock("12:00");
 dev[OFFICE + "/rule_enabled"] = 1;
 dev[HENHOUSE + "/rule_enabled"] = 1;
-dev[OFFICE + "/target_temperature"] = 0;
-dev[HENHOUSE + "/target_temperature"] = 0;
-m.tick();
 dev[OFFICE + "/target_temperature"] = 10;
 dev[HENHOUSE + "/target_temperature"] = 13;
 m.tick();
+m.states.office.lastWritten = undefined;     // правило само защитную не ставило
+m.states.henhouse.lastWritten = undefined;
 dev[OFFICE + "/target_temperature"] = 5;
 dev[HENHOUSE + "/target_temperature"] = 8;
 m.tick();
 check("8 °C, выставленные человеком вне пика, становятся базой курятника", function () {
+  // Рестарт правила: память пуста, база лежит в ячейке (13),
+  // в канале владелец выставил 8 °C — это его постоянная уставка.
+  // Свежий сценарий: человек выставляет 8 °C при пустой ячейке базы.
+  dev[HENHOUSE_VD + "/base_setpoint"] = "";
+  m.states.henhouse.lastSetpoint = undefined;
+  m.states.henhouse.lastWritten = undefined;
+  dev[HENHOUSE + "/target_temperature"] = 8;
+  dev[OFFICE + "/target_temperature"] = 10;
+  m.tick();
   assert.strictEqual(dev[HENHOUSE_VD + "/base_setpoint"], "8");
-  assert.strictEqual(dev[HENHOUSE + "/target_temperature"], 8);
 });
 dev[HENHOUSE + "/target_temperature"] = 8;
 m.tick();

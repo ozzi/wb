@@ -362,6 +362,12 @@ function tickZone(z, record) {
     if (ruleEnabled === 0 || ruleEnabled === false) {
         setCell(z, 'reason', 'сценарий ' + z.vd + ' выключен (rule_enabled = 0)');
         setCell(z, 'next_event', '');
+        // Пока сценарий выключен, уставку на нём могут поменять (человек,
+        // возврат сохранённого значения). Память о ней не должна пережить этот
+        // промежуток, иначе первое чтение после включения выдаст себя за
+        // ручную правку.
+        st.lastSetpoint = undefined;
+        st.lastWritten = undefined;
         return;
     }
 
@@ -396,8 +402,6 @@ function tickZone(z, record) {
     var baseKnown = isFinite(cellBase) && cellBase > 0;
     var base = baseOrDefault(cellBase, z.fallback);
     var yielded = peakKey !== '' && dev[z.dev + '/peak_yield'] === peakKey;
-    var inPeak = zone === ZONE_PEAK;
-    var changedByHand = st.lastSetpoint !== undefined && st.lastSetpoint !== setpoint;
     // Что считается ручной правкой: правило само пишет уставку только при
     // входе в пик (понижение до защитной) и при выходе (возврат базы).
     // Изменение внутри пика без участия правила — это человек.
@@ -409,8 +413,18 @@ function tickZone(z, record) {
         // базу) базой не становится. Отличаем по трём признакам сразу: на
         // канале ровно защитная уставка, в ячейке другая база, и последняя
         // запись правила была защитной уставкой (вход в этот пик).
-        var isTail = isPeakValue && baseKnown && cellBase !== setpoint &&
-            st.lastWritten === z.peakSetpoint;
+        // В памяти не было записи (рестарт правила) — считаем хвостом при
+        // любой базе, кроме совпадающей: защитное значение базой владельца
+        // не бывает, если только человек не выставит ровно его (тогда
+        // канал и ячейка совпадают).
+        // Хвост узнаём по памяти записи. Память теряется только при рестарте
+        // правила — тогда остаток окна пика на канале неотличим от уставки,
+        // которую владелец выставил руками, и действует безопасная сторона:
+        // база в ячейке сохранится (она не перезаписывается), а следующий
+        // вход в пик понизит уставку заново.
+        var tailByMemory = st.lastWritten === z.peakSetpoint || (st.lastWritten === undefined && baseKnown);
+        var isTail = isPeakValue && tailByMemory &&
+            (!baseKnown || cellBase !== setpoint);
         if (!isTail) {
             base = setpoint;
             baseKnown = true;
@@ -425,8 +439,9 @@ function tickZone(z, record) {
         base = z.fallback;
         baseKnown = true;
         setCell(z, 'base_setpoint', String(base));
-        setCell(z, 'peak_yield', peakKey);
-        yielded = true;
+        setCell(z, 'peak_yield', peakKey);        // наш след, а не правка человека
+        // yielded не ставим и peak_yield не трогаем: на канале уже защитная
+        // уставка, want совпадёт с ней, и правило переписывать ничего не будет.
         log.info(z.logLabel + ' по тарифу: базы нет, на канале след ' + setpoint +
             ' °C — принимаю базой ' + base + ' °C');
     } else if (!baseKnown) {
@@ -440,8 +455,12 @@ function tickZone(z, record) {
         yielded = true;
         log.info(z.logLabel + ' по тарифу: базы нет, в пике принята текущая уставка ' +
             setpoint + ' °C как базовая');
-    } else if (!isPeakValue && st.lastSetpoint !== undefined &&
-            st.lastSetpoint !== setpoint) {
+    } else if (!isPeakValue &&
+            ((st.lastSetpoint !== undefined && st.lastSetpoint !== setpoint) ||
+             st.lastWritten === setpoint)) {
+        // Уставку изменили внутри пика. Защитную сюда не пускаем: она либо
+        // наша же запись, либо пол, который владелец держит постоянно (тогда
+        // он уже лежит в базе и ничего делать не нужно).
         // Изменилось внутри пика: человек поднял или опустил уставку.
         // Значение становится базой и до конца окна не откатывается.
         base = setpoint;
@@ -474,10 +493,14 @@ function tickZone(z, record) {
     // прочитанное до того, как сценарий устоится, выдаст себя за ручную правку.
     if (record !== false) {
         st.lastSetpoint = setpoint;
+        if (st.lastWritten === setpoint) {
+            st.lastWritten = undefined;      // наша запись подтверждена каналом
+        }
     }
 
     if (setpoint === want) {
         setCell(z, 'setpoint_now', String(want));
+        if (st.lastWritten === setpoint) { st.lastWritten = undefined; }
         return;
     }
     if (!writeSetpoint(z, want)) {
