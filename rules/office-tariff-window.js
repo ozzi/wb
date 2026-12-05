@@ -1,26 +1,40 @@
-// Version: 2
-// Офис: в часы пика тарифа термостат держит защитную уставку.
+// Version: 3
+// Термостаты офиса и курятника: в часы пика тарифа защитная уставка.
 //
 // Задача: в зоне пика трёхзонного тарифа (08:00-11:00, 20:00-22:00) не греть
-// офис по самой дорогой цене. В полупик и ночь сценарий работает как раньше
-// (уставка владельца, по умолчанию 10 °C).
+// помещение по самой дорогой цене. В полупик и ночь сценарии работают как
+// раньше (уставка владельца).
 //
-// Почему уставка, а не выключение сценария (v1 выключал rule_enabled):
+// v3 (05.12.2026): правило стало двухканальным — офис (поведение v2 не
+// меняется) и курятник. Курятник управляется тем же кодом: свой VD
+// henhouse-tariff-window со своими ячейками base_setpoint / peak_yield,
+// но тарифные зоны общие. Для курятника защитная уставка 8 °C, а не 5 °C.
+//
+// Почему для курятника уставка, а не выключение сценария: до v3 днём с
+// восхода до заката его сценарий выключало отдельное правило
+// kuryatnik-termo-dayoff.js (открывали лаз для выгула, а вместе с ним —
+// продых). 04-05.12.2026 это дало за сутки падение с 13 до 1.9 °C. Минимум
+// канала сценария — 5 °C, поэтому днём нужен свой пол: птица должна иметь
+// сухое место не ниже 8 °C даже при открытом лазе.
+//
+// Почему уставка, а не выключение сценария (офис, v1 выключал rule_enabled):
 // в офисе хранится химия для бассейна, и «совсем без отопления» — это риск.
 // С понижением уставки правила в пик остаётся работающий регулятор: если
 // это правило упадёт, зависнет или его снимут, сценарий продолжит держать
-// защитные 5 °C, а не оставит помещение без нагрева вообще (инцидент 19.11.2026:
-// сценарий офиса остался выключенным на трое суток при 7 °C в помещении).
+// защитную уставку, а не оставит помещение без нагрева вообще (инцидент
+// 19.11.2026: сценарий офиса остался выключенным на трое суток при 7 °C).
 //
 // 5 °C — минимум канала wbsc_office2/target_temperature (temperatureLimits
 // min в /etc/wb-scenarios.conf). Ниже сценарий не примет, поэтому уставку
 // не опускаем: при гистерезисе 0.5 конвектор включится на 4.5 °C. Меньше
 // не нужно — задача правила не «выстудить офис», а не греть в дорогой час.
+// У канала курятника тот же минимальный предел, но его защитные 8 °C выше:
+// 5 °C для птицы — не защита.
 //
-// heating_allowed теперь всегда 1: правило нагрев не запрещает, оно только
-// понижает уставку. Канал сохранён для scenario-keepalive.js (он подавляется
-// по этому каналу), поэтому сторож снова лечит аварийно выключенный сценарий
-// и в пик — безопасно, потому что уставка в пик защитная.
+// heating_allowed всегда 1: правило нагрев не запрещает, оно только понижает
+// уставку. Канал сохранён для scenario-keepalive.js (он подавляется по этому
+// каналу), поэтому сторож снова лечит аварийно выключенный сценарий и в пик —
+// безопасно, потому что уставка в пик защитная.
 //
 // Уставка владельца не захардкожена: правило запоминает её в ячейке
 // base_setpoint (значения ячеек переживают рестарт wb-rules). Если человек
@@ -28,18 +42,38 @@
 // правило принимает новое значение за базовое и до конца текущего окна пика
 // его не трогает (ячейка peak_yield хранит окно, в котором так случилось).
 //
+// Если канал одного помещения пропал (сценарий переименовали, шлейф
+// отвалился), правило пишет это только в его VD и продолжает работать с
+// остальными: общий ранний выход валил бы второе помещение заодно с первым.
+//
 // Время считаем сами: Date.now() в UTC + TZ_OFFSET_MIN (Самара, UTC+4).
 // Часовой пояс контроллера может быть Europe/Moscow — на него не опираемся.
 //
 // Движок wb-rules — ECMAScript 5.1, поэтому var и function.
 
 var CFG = {
-    dev: 'office-tariff-window',
-    vd: 'wbsc_office2',                  // VD сценария термостата офиса
-    peakSetpoint: 5,                     // защитная уставка в пике (минимум канала)
-    baseFallback: 10,                    // если base_setpoint ещё не записан
     tzOffsetMin: 240,                    // Самара, UTC+4
-    tickMs: 30 * 1000
+    tickMs: 30 * 1000,
+    // Помещения. vd — VD сценария термостата (wb-scenarios), dev — свой VD
+    // правила (значения его ячеек переживают рестарт wb-rules).
+    zones: [
+        {
+            key: 'office',
+            title: 'Офис: тарифные зоны',
+            vd: 'wbsc_office2',
+            dev: 'office-tariff-window',
+            peakSetpoint: 5,             // защитная уставка в пике (минимум канала)
+            fallback: 10                 // если base_setpoint ещё не записан
+        },
+        {
+            key: 'henhouse',
+            title: 'Курятник: тарифные зоны',
+            vd: 'wbsc_henhouse2',
+            dev: 'henhouse-tariff-window',
+            peakSetpoint: 8,             // птица: ниже 8 °C не опускаем и в пике
+            fallback: 13
+        }
+    ]
 };
 
 // Тарифные зоны (трёхзонный тариф): интервалы в минутах от полуночи.
@@ -112,19 +146,20 @@ function peakWindowKey(minutes, dayKey) {
 }
 
 // Базовая уставка из ячейки VD. Пустая строка, мусор и ноль — «ещё не
-// записана»: 0 законной уставкой офиса быть не может.
-function baseOrDefault(value) {
+// записана»: 0 законной уставкой быть не может. Резерв — своё у каждого
+// помещения (офис 10, курятник 13).
+function baseOrDefault(value, fallback) {
     var n = Number(value);
     if (isFinite(n) && n > 0) {
         return n;
     }
-    return CFG.baseFallback;
+    return fallback;
 }
 
 // Уставка, которую правило должно держать в этой зоне.
-function setpointFor(zone, base, yielded) {
+function setpointFor(zone, base, yielded, peakSetpoint) {
     if (zone === ZONE_PEAK && !yielded) {
-        return CFG.peakSetpoint;
+        return peakSetpoint;
     }
     return base;
 }
@@ -163,197 +198,209 @@ function dayKeyOf(localMs) {
     return d.getUTCFullYear() + '-' + pad2(d.getUTCMonth() + 1) + '-' + pad2(d.getUTCDate());
 }
 
-defineVirtualDevice(CFG.dev, {
-    title: 'Офис: тарифные зоны',
-    cells: {
-        enabled: {
-            title: 'Автоматика включена',
-            type: 'switch',
-            value: true
-        },
-        manual: {
-            title: 'Ручной режим до конца суток',
-            type: 'switch',
-            value: false
-        },
-        manual_day: {
-            title: 'Ручной режим включён (дата)',
-            type: 'text',
-            value: '',
-            readonly: true
-        },
-        heating_allowed: {
-            title: 'Нагрев разрешён',
-            type: 'switch',
-            value: true,
-            readonly: true
-        },
-        base_setpoint: {
-            title: 'Уставка владельца, °C',
-            type: 'text',
-            value: '',
-            readonly: true
-        },
-        setpoint_now: {
-            title: 'Уставка сейчас, °C',
-            type: 'text',
-            value: '',
-            readonly: true
-        },
-        peak_yield: {
-            title: 'Ручная правка в пике (окно)',
-            type: 'text',
-            value: '',
-            readonly: true
-        },
-        zone: {
-            title: 'Зона тарифа',
-            type: 'text',
-            value: '',
-            readonly: true
-        },
-        reason: {
-            title: 'Причина',
-            type: 'text',
-            value: '',
-            readonly: true
-        },
-        next_event: {
-            title: 'Следующее переключение',
-            type: 'text',
-            value: '',
-            readonly: true
-        }
-    }
-});
+// Виртуальные устройства и состояние — по одной штуке на помещение из CFG.zones.
+var states = {};
 
-var state = {
-    lastSetpoint: undefined,   // уставка, которую видели на прошлом тике
-    lastReason: '',
-    noScenario: false,         // внешний канал target_temperature не виден
-    warnKey: ''                // чтобы не сыпать warning каждый тик
-};
+function makeVd(z) {
+    defineVirtualDevice(z.dev, {
+        title: z.title,
+        cells: {
+            enabled: {
+                title: 'Автоматика включена',
+                type: 'switch',
+                value: true
+            },
+            manual: {
+                title: 'Ручной режим до конца суток',
+                type: 'switch',
+                value: false
+            },
+            manual_day: {
+                title: 'Ручной режим включён (дата)',
+                type: 'text',
+                value: '',
+                readonly: true
+            },
+            heating_allowed: {
+                title: 'Нагрев разрешён',
+                type: 'switch',
+                value: true,
+                readonly: true
+            },
+            base_setpoint: {
+                title: 'Уставка владельца, °C',
+                type: 'text',
+                value: '',
+                readonly: true
+            },
+            setpoint_now: {
+                title: 'Уставка сейчас, °C',
+                type: 'text',
+                value: '',
+                readonly: true
+            },
+            peak_yield: {
+                title: 'Ручная правка в пике (окно)',
+                type: 'text',
+                value: '',
+                readonly: true
+            },
+            zone: {
+                title: 'Зона тарифа',
+                type: 'text',
+                value: '',
+                readonly: true
+            },
+            reason: {
+                title: 'Причина',
+                type: 'text',
+                value: '',
+                readonly: true
+            },
+            next_event: {
+                title: 'Следующее переключение',
+                type: 'text',
+                value: '',
+                readonly: true
+            }
+        }
+    });
+    states[z.key] = {
+        lastSetpoint: undefined,   // уставка, которую видели на прошлом тике
+        lastReason: '',
+        noScenario: false,         // внешний канал target_temperature не виден
+        warnKey: ''                // чтобы не сыпать warning каждый тик
+    };
+}
+
+for (var ZI = 0; ZI < CFG.zones.length; ZI++) {
+    makeVd(CFG.zones[ZI]);
+}
 
 // Запись в VD только при изменении: иначе каждое тиканье публикует пакет
 // в топик, и MQTT-триггер в HA срабатывает на каждое сообщение.
-function setCell(control, value) {
-    if (dev[CFG.dev + '/' + control] !== value) {
-        dev[CFG.dev + '/' + control] = value;
+function setCell(z, control, value) {
+    var topic = z.dev + '/' + control;
+    if (dev[topic] !== value) {
+        dev[topic] = value;
     }
 }
 
 // Запись уставки в сценарий с проверкой: чужой контрол может отвергнуть
 // значение (например, если владелец сузит temperatureLimits), и тогда
 // витрина не должна показывать, что правило своё сделало.
-function writeSetpoint(value) {
-    dev[CFG.vd + '/target_temperature'] = value;
-    var now = Number(dev[CFG.vd + '/target_temperature']);
+function writeSetpoint(z, value) {
+    var st = states[z.key];
+    dev[z.vd + '/target_temperature'] = value;
+    var now = Number(dev[z.vd + '/target_temperature']);
     if (now !== value) {
-        var key = CFG.vd + ':' + value;
-        if (state.warnKey !== key) {
-            state.warnKey = key;
-            log.warning('офис по тарифу: сценарий не принял уставку ' + value +
+        var key = z.vd + ':' + value;
+        if (st.warnKey !== key) {
+            st.warnKey = key;
+            log.warning(z.key + ' по тарифу: сценарий не принял уставку ' + value +
                 ' (на шине ' + now + ')');
         }
         return false;
     }
-    state.warnKey = '';
+    st.warnKey = '';
     return true;
 }
 
 // Человеческая причина решения — из тех же входов, что и уставка.
-function reasonFor(zone, automatic, yielded, disabled) {
+function reasonFor(z, zone, automatic, yielded, disabled) {
     if (!automatic) {
         return disabled ? 'автоматика выключена' : 'ручной режим до конца суток';
     }
     if (zone === ZONE_PEAK) {
         return yielded ? 'ручная правка в пике, уставку не меняю'
-                       : 'пик тарифа: уставка ' + CFG.peakSetpoint + ' °C';
+                       : 'пик тарифа: уставка ' + z.peakSetpoint + ' °C';
     }
     return zone === ZONE_NIGHT ? 'ночь: уставка по термостату'
                                : 'полупик: уставка по термостату';
 }
 
-function tick() {
+function tickZone(z) {
+    var st = states[z.key];
     var localMs = Date.now() + CFG.tzOffsetMin * 60000;
     var minutes = localMinutesOfDay(localMs);
     var key = dayKeyOf(localMs);
 
     // Внешний канал может исчезнуть (сценарий переименовали, шлейф отвалился).
     // Без проверки правило молча ретраило бы запись каждые 30 с, а витрина
-    // показывала бы штатное состояние при неработающем управлении.
-    var raw = dev[CFG.vd + '/target_temperature'];
+    // показывала бы штатное состояние при неработающем управлении. Сбой
+    // одного помещения не должен валить остальные: выходим из этого тик.
+    var raw = dev[z.vd + '/target_temperature'];
     if (raw === undefined) {
-        setCell('reason', 'нет сценария ' + CFG.vd);
-        setCell('next_event', '');
-        if (!state.noScenario) {
-            state.noScenario = true;
-            log.error('офис по тарифу: не найден ' + CFG.vd + '/target_temperature — ' +
+        setCell(z, 'reason', 'нет сценария ' + z.vd);
+        setCell(z, 'next_event', '');
+        if (!st.noScenario) {
+            st.noScenario = true;
+            log.error(z.key + ' по тарифу: не найден ' + z.vd + '/target_temperature — ' +
                 'понижение уставки не работает');
         }
         return;
     }
-    if (state.noScenario) {
-        state.noScenario = false;
-        state.lastSetpoint = undefined;
-        state.lastReason = '';
-        log.info('офис по тарифу: сценарий снова виден, управление восстановлено');
+    if (st.noScenario) {
+        st.noScenario = false;
+        st.lastReason = '';
+        log.info(z.key + ' по тарифу: сценарий снова виден, управление восстановлено');
     }
 
     // Числом, а не строкой: range-контрол может отдать '5', а сравнение
     // '5' === 5 ложно, и правило писало бы в чужой топик каждые 30 секунд.
     var setpoint = Number(raw);
     if (!isFinite(setpoint) || setpoint <= 0) {
-        setCell('reason', 'уставка сценария недостоверна: ' + raw);
-        setCell('next_event', '');
+        setCell(z, 'reason', 'уставка сценария недостоверна: ' + raw);
+        setCell(z, 'next_event', '');
         return;
     }
 
     // Ручной режим живёт до конца суток. Дата включения берётся из ячейки VD:
     // значения ячеек переживают рестарт wb-rules, а state в памяти — нет,
     // иначе первый тик после деплоя сбрасывал бы выбор пользователя.
-    var manualDay = dev[CFG.dev + '/manual_day'];
-    if (dev[CFG.dev + '/manual'] === true) {
+    var manualDay = dev[z.dev + '/manual_day'];
+    if (dev[z.dev + '/manual'] === true) {
         if (!manualDay) {
-            setCell('manual_day', key);          // только что включили руками
+            setCell(z, 'manual_day', key);           // только что включили руками
         } else if (manualDay !== key) {
-            setCell('manual', false);            // сутки сменились
-            setCell('manual_day', '');
-            log.info('офис по тарифу: ручной режим сброшен, новые сутки ' + key);
+            setCell(z, 'manual', false);             // сутки сменились
+            setCell(z, 'manual_day', '');
+            log.info(z.key + ' по тарифу: ручной режим сброшен, новые сутки ' + key);
         }
     } else if (manualDay) {
-        setCell('manual_day', '');               // выключили руками
+        setCell(z, 'manual_day', '');                // выключили руками
     }
 
     var zone = zoneAt(minutes);
     var peakKey = peakWindowKey(minutes, key);
-    var cellBase = Number(dev[CFG.dev + '/base_setpoint']);
+    var cellBase = Number(dev[z.dev + '/base_setpoint']);
     var baseKnown = isFinite(cellBase) && cellBase > 0;
-    var base = baseOrDefault(cellBase);
-    var yielded = peakKey !== '' && dev[CFG.dev + '/peak_yield'] === peakKey;
-    var changedByHand = state.lastSetpoint !== undefined && state.lastSetpoint !== setpoint;
+    var base = baseOrDefault(cellBase, z.fallback);
+    var yielded = peakKey !== '' && dev[z.dev + '/peak_yield'] === peakKey;
+    var changedByHand = st.lastSetpoint !== undefined && st.lastSetpoint !== setpoint;
 
     if (zone !== ZONE_PEAK) {
-        // Вне пика база — то, что стоит на сценарии. Защитные 5 °C базой не
-        // считаются: это либо наш же след после рестарта, либо намеренные
-        // 5 °C, и во втором случае они уже лежат в ячейке.
-        if (setpoint !== CFG.peakSetpoint) {
+        // Вне пика база — то, что стоит на сценарии. Защитная уставка базой не
+        // считается: это либо наш же след после рестарта, либо намеренно
+        // выставленное защитное значение, и во втором случае оно уже лежит
+        // в ячейке.
+        if (setpoint !== z.peakSetpoint) {
             base = setpoint;
             baseKnown = true;
-            setCell('base_setpoint', String(base));
+            setCell(z, 'base_setpoint', String(base));
         } else if (!baseKnown) {
-            base = CFG.baseFallback;
-            setCell('base_setpoint', String(base));
+            base = z.fallback;
+            setCell(z, 'base_setpoint', String(base));
         }
-    } else if (!baseKnown && setpoint === CFG.peakSetpoint) {
-        // Базы нет, а на канале уже защитные 5 °C: это может быть наш же след
-        // после потери ячейки (значение канала рестарт переживает, ячейка —
-        // нет). За базу их принимать нельзя, иначе офис с химией бассейна
-        // останется на 5 °C навсегда. Как и вне пика — fallback.
-        base = CFG.baseFallback;
+    } else if (!baseKnown && setpoint === z.peakSetpoint) {
+        // Базы нет, а на канале уже защитная уставка: это может быть наш же
+        // след после потери ячейки (значение канала рестарт переживает,
+        // ячейка — нет). За базу её принимать нельзя, иначе помещение
+        // останется на защитном значении навсегда. Как и вне пика — fallback.
+        base = z.fallback;
         baseKnown = true;
-        setCell('base_setpoint', String(base));
-        log.info('офис по тарифу: базы нет, на канале защитные ' + setpoint +
+        setCell(z, 'base_setpoint', String(base));
+        log.info(z.key + ' по тарифу: базы нет, на канале защитные ' + setpoint +
             ' °C — принимаю базой ' + base + ' °C');
     } else if (!baseKnown) {
         // Первый запуск пришёлся на пик, базы ещё нет. Понижать не с чем
@@ -361,72 +408,90 @@ function tick() {
         // трогаю, иначе после пика владельцу вернулось бы не его значение.
         base = setpoint;
         baseKnown = true;
-        setCell('base_setpoint', String(base));
-        setCell('peak_yield', peakKey);
+        setCell(z, 'base_setpoint', String(base));
+        setCell(z, 'peak_yield', peakKey);
         yielded = true;
-        log.info('офис по тарифу: базы нет, в пике принята текущая уставка ' +
+        log.info(z.key + ' по тарифу: базы нет, в пике принята текущая уставка ' +
             setpoint + ' °C как базовая');
-    } else if (changedByHand && setpoint !== CFG.peakSetpoint) {
+    } else if (changedByHand && setpoint !== z.peakSetpoint) {
         // Ручная правка в пике: и первая, и повторная после неё. Любое
         // значение, выставленное человеком, становится базой и не откатывается.
         base = setpoint;
-        setCell('base_setpoint', String(base));
+        setCell(z, 'base_setpoint', String(base));
         if (!yielded) {
-            setCell('peak_yield', peakKey);
+            setCell(z, 'peak_yield', peakKey);
             yielded = true;
         }
-        log.info('офис по тарифу: уставка изменена руками в пике (' + setpoint +
+        log.info(z.key + ' по тарифу: уставка изменена руками в пике (' + setpoint +
             ' °C), до конца окна не понижаю');
     }
 
-    var automatic = dev[CFG.dev + '/enabled'] !== false && dev[CFG.dev + '/manual'] !== true;
-    var want = automatic ? setpointFor(zone, base, yielded) : base;
-    var reason = reasonFor(zone, automatic, yielded, dev[CFG.dev + '/enabled'] === false);
+    var automatic = dev[z.dev + '/enabled'] !== false && dev[z.dev + '/manual'] !== true;
+    var want = automatic ? setpointFor(zone, base, yielded, z.peakSetpoint) : base;
+    var reason = reasonFor(z, zone, automatic, yielded, dev[z.dev + '/enabled'] === false);
 
-    setCell('zone', zone);
-    setCell('heating_allowed', true);
-    setCell('reason', reason);
+    setCell(z, 'zone', zone);
+    setCell(z, 'heating_allowed', true);
+    setCell(z, 'reason', reason);
     if (peakKey === '') {
-        setCell('peak_yield', '');               // окно сменилось — правка исчерпана
+        setCell(z, 'peak_yield', '');                // окно сменилось — правка исчерпана
     }
 
     var next = nextSwitch(minutes);
-    setCell('next_event', (next.tomorrow ? 'завтра ' : '') +
+    setCell(z, 'next_event', (next.tomorrow ? 'завтра ' : '') +
         (next.back ? 'вернуть уставку ' + base + ' ' : 'понизить уставку до ' +
-            CFG.peakSetpoint + ' ') + toTimeStr(next.minutes));
+            z.peakSetpoint + ' ') + toTimeStr(next.minutes));
 
-    state.lastSetpoint = setpoint;
+    st.lastSetpoint = setpoint;
 
     if (setpoint === want) {
-        setCell('setpoint_now', String(want));
+        setCell(z, 'setpoint_now', String(want));
         return;
     }
-    if (!writeSetpoint(want)) {
+    if (!writeSetpoint(z, want)) {
         // Витрина не должна показывать уставку, которую сценарий не принял.
         return;
     }
-    setCell('setpoint_now', String(want));
-    if (reason !== state.lastReason) {
-        state.lastReason = reason;
-        log.info('офис по тарифу: уставка ' + want + ' °C (' + reason + ')');
+    setCell(z, 'setpoint_now', String(want));
+    if (reason !== st.lastReason) {
+        st.lastReason = reason;
+        log.info(z.key + ' по тарифу: уставка ' + want + ' °C (' + reason + ')');
+    }
+}
+
+function tick() {
+    for (var i = 0; i < CFG.zones.length; i++) {
+        tickZone(CFG.zones[i]);
     }
 }
 
 setInterval(tick, CFG.tickMs);
 
 // Как только автоматику включают переключателем или снимают ручной режим —
-// приводим уставку в норму сразу, не дожидаясь ближайшего тика (до 30 с).
+// приводим уставки в норму сразу, не дожидаясь ближайшего тика (до 30 с).
+// Список наблюдаемых топиков зависит от CFG.zones, поэтому собирается здесь же.
+var watchTopics = [];
+for (var WI = 0; WI < CFG.zones.length; WI++) {
+    watchTopics.push(CFG.zones[WI].dev + '/enabled');
+    watchTopics.push(CFG.zones[WI].dev + '/manual');
+}
+
 defineRule('office-tariff-window-immediate', {
-    whenChanged: [
-        CFG.dev + '/enabled',
-        CFG.dev + '/manual'
-    ],
+    whenChanged: watchTopics,
     then: function () {
         tick();
     }
 });
 
-tick();
+// Первый расчёт — отложенно, а не сразу на загрузке файла. При старте
+// в пике ранний tick() успевает прочитать уставку, которой правило не видело
+// в прошлом окне, и потом принимает её за ручную правку. Через CFG.tickMs
+// состояние уже соответствует «как было до окна». Пока ждём — дёргаем tick
+// только по событиям переключателей, но не помним, что видели уставку
+// (st.lastSetpoint не обновлён = первое чтение не считается правкой).
+// Таймер в wb-rules — setTimeout (как в остальных домашних правилах);
+// в тестах он заглушка, тест вызывает tick() сам.
+setTimeout(tick, CFG.tickMs);
 
 // Для тестов в node (tests/office-tariff-window.test.js): на контроллере
 // module отсутствует, экспорт не мешает.
@@ -439,7 +504,8 @@ if (typeof module !== 'undefined' && module.exports) {
         baseOrDefault: baseOrDefault,
         setpointFor: setpointFor,
         tick: tick,
-        state: state,
+        states: states,
+        CFG: CFG,
         PEAK: PEAK,
         SEMI: SEMI
     };
